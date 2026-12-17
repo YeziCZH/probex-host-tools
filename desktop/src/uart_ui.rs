@@ -133,6 +133,10 @@ impl State {
 
     #[cfg(all(test, unix))]
     pub(crate) fn test_connect(&mut self, ctx: &egui::Context, path: String) {
+        // serialport uses baud 0 to skip unsupported speed ioctls on macOS PTYs.
+        if cfg!(target_os = "macos") {
+            self.config.baud = 0;
+        }
         self.port = path;
         self.connect(ctx);
     }

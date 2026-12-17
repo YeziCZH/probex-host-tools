@@ -4,6 +4,8 @@
 
 **ProbeX Desktop** (`probex-desktop`) and its standalone companion utilities (**`probex-spi-programmer`** and **`probex-fpga-programmer`**) are native cross-platform GUI applications for Windows, macOS, and Linux. Plug in your ProbeX hardware over USB to inspect probe status, check wiring with interactive pinout diagrams, program MCUs, SPI NOR flash, or FPGAs, run GDB Server, view SEGGER RTT and USB CDC serial logs, capture target variables, and configure AI coding agent MCP integration.
 
+Starting with the next release, use **About** in any of the three apps to view or copy the bundle version. Run `probex-desktop --version`, `probex-spi-programmer --version` or `probex-fpga-programmer --version` to check it without opening a window or connecting to a probe.
+
 **ProbeX Lite boards** share a USB product name. Select the probe by serial number. Desktop reads the firmware profile to show HSLink Pro (J1) or akaLink Lite (J103) wiring. SPI programming requires a compatible SPI 1.3 tunnel and instance 0. SPI NOR support alone does not enable FPGA configuration GPIO. Refresh after changing firmware.
 
 On akaLink Lite, SN74LVC1T45 level shifters translate between the 3.3 V probe side and the target side supplied by VTref on J103.1 (1.7–5.0 V for debugging). The firmware advertises read-only Auto (`preset_mask=0x0020`, `supports_preset_config=false`). Target-side `io_mv` follows valid `vref_mv` readings. Older firmware reporting a fixed preset requires an update to advertise Auto.

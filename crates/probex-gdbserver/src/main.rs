@@ -74,7 +74,7 @@ impl Wire {
 #[command(
     after_help = "Try --list-devices, --device hpm6e00evk, or --script board.hpscript. A terminal can prompt for connection settings."
 )]
-#[command(version)]
+#[command(version = probex_proto::host_version(env!("CARGO_PKG_VERSION")))]
 struct Args {
     /// The port GDB connects to. 3333 is the convention OpenOCD uses, and most
     /// IDE defaults are built around it.

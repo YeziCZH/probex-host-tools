@@ -198,7 +198,10 @@ mod unix_impl {
                     );
                 }
                 "--version" => {
-                    println!("probexd {}", env!("CARGO_PKG_VERSION"));
+                    println!(
+                        "probexd {}",
+                        probex_proto::host_version(env!("CARGO_PKG_VERSION"))
+                    );
                     std::process::exit(0);
                 }
                 "--help" | "-h" => {

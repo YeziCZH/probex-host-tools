@@ -223,6 +223,8 @@ def main() -> int:
     version = bundle_version(desktop_dir)
 
     if not args.skip_build:
+        # Cargo tracks option_env! changes, including when reusing cached builds.
+        os.environ["PROBEX_BUNDLE_VERSION"] = version
         # 1. Companion binaries from ./ (pinned Rust 1.87.0)
         packages = ["probex-cli", "probex-gdbserver", "probex-mcp"]
         features = [

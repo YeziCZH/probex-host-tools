@@ -39,14 +39,19 @@ def verify(archive: Path) -> None:
             "desktop", "spi-programmer", "fpga-programmer", "cli", "mcp", "gdbserver"
         )]
         helper = f"fpga/openFPGALoader{suffix}"
-        binaries.append(helper)
         if not suffix:
             binaries.append("probexd")
-        for name in binaries:
+        for name in [*binaries, helper]:
             if name not in files or not os.access(root / name, os.X_OK):
                 raise ValueError(f"Missing or non-executable binary: {name}")
         if not {"LICENSE", "THIRD_PARTY.md"} <= files.keys():
             raise ValueError("Missing license files")
+        for name in binaries:
+            expected = f"{Path(name).stem} {info['version']}"
+            actual = subprocess.check_output([root / name, "--version"], text=True, timeout=30).strip()
+            if actual != expected:
+                raise ValueError(f"{name}: expected {expected!r}, got {actual!r}")
+            print(actual)
         subprocess.run([root / f"probex-cli{suffix}", "--help"], check=True, timeout=30)
         subprocess.run([root / helper, "--version"], check=True, timeout=30)
 

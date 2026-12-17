@@ -148,7 +148,7 @@ impl App {
 
         serde_json::json!({
             "schema_version": 1,
-            "app_version": env!("CARGO_PKG_VERSION"),
+            "app_version": crate::shared::APP_VERSION,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "runtime_mode": if self.runtime.is_daemon() { "daemon" } else { "direct" },
@@ -228,6 +228,10 @@ mod tests {
 
         let bundle = app.diagnostic_bundle();
         assert_eq!(bundle["schema_version"], 1);
+        assert_eq!(
+            bundle["app_version"],
+            option_env!("PROBEX_BUNDLE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
         assert_eq!(bundle["targets"]["firmware_file"], "app.elf");
         assert_eq!(bundle["targets"]["svd_file"], "STM32F407.svd");
         assert_eq!(

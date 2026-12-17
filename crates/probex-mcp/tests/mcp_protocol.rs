@@ -670,6 +670,10 @@ fn stdio_handshake_catalog_and_prompts() {
     assert_eq!(lines.len(), 12); // 11 requests + 1 parse error (notification omitted)
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "probex-mcp");
+    assert_eq!(
+        lines[0]["result"]["serverInfo"]["version"],
+        option_env!("PROBEX_BUNDLE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
 
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 29);

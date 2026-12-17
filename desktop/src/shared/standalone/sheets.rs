@@ -114,7 +114,7 @@ impl<T: StandaloneTool> StandaloneShell<T> {
             kit::detail(
                 ui,
                 l.t("App version", "应用版本"),
-                env!("CARGO_PKG_VERSION"),
+                crate::shared::APP_VERSION,
             );
             kit::detail(ui, l.t("License", "项目许可"), "BSD-3-Clause");
             kit::copy_button(
@@ -125,7 +125,7 @@ impl<T: StandaloneTool> StandaloneShell<T> {
                 &format!(
                     "{} {}",
                     self.tool.about_product_name(),
-                    env!("CARGO_PKG_VERSION")
+                    crate::shared::APP_VERSION
                 ),
             );
         });

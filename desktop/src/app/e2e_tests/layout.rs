@@ -7,6 +7,22 @@ use super::fixtures::{
 use super::*;
 use probex_core::VoltagePreset;
 
+#[test]
+fn about_displays_the_compiled_version_in_both_languages() {
+    let ctx = test_ctx();
+    let mut app = mock_app(&ctx);
+    await_frame(&mut app, &ctx, |app| !app.pending);
+    app.page = Page::About;
+    let expected = option_env!("PROBEX_BUNDLE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    for language in [Language::English, Language::Chinese] {
+        app.prefs.language = language;
+        let shapes = render_settled(&mut app, &ctx, [1220., 790.]);
+        assert!(text_shapes(&shapes)
+            .iter()
+            .any(|(text, _, _)| text == expected));
+    }
+}
+
 fn cortex_selection(app: &App) -> Selection {
     let catalog = app.cortex.catalog.as_ref().unwrap();
     let device = catalog

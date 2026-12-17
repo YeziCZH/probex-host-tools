@@ -14,6 +14,15 @@ mod native_debug;
 mod requests;
 mod responses;
 
+/// The packager sets this at compile time for both Cargo workspaces.
+/// Standalone Cargo builds retain the calling package's own version.
+pub const fn host_version(package_version: &'static str) -> &'static str {
+    match option_env!("PROBEX_BUNDLE_VERSION") {
+        Some(version) => version,
+        None => package_version,
+    }
+}
+
 /// Maximum binary image payload accepted for flash staging / bulk memory operations.
 pub const MAX_BULK: usize = 16 * 1024 * 1024;
 

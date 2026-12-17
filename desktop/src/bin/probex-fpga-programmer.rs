@@ -6,6 +6,9 @@ use probex_desktop_ui::shared::standalone::StandaloneLauncher;
 
 fn main() -> std::process::ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if probex_desktop_ui::shared::print_version_if_requested(env!("CARGO_BIN_NAME"), &args) {
+        return std::process::ExitCode::SUCCESS;
+    }
     if !args.is_empty()
         && std::env::var_os("PROBEX_DEV_TOOL_BRIDGE").as_deref() != Some(std::ffi::OsStr::new("1"))
     {

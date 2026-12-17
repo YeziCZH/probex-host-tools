@@ -113,7 +113,7 @@ impl App {
                     kit::detail(
                         ui,
                         l.t("App version", "应用版本"),
-                        env!("CARGO_PKG_VERSION"),
+                        crate::shared::APP_VERSION,
                     );
                     kit::detail(ui, l.t("License", "项目许可"), "BSD-3-Clause");
                     kit::copy_button(
@@ -121,7 +121,7 @@ impl App {
                         "version",
                         l.t("Copy version", "复制版本信息"),
                         crate::app::i18n::copied(l),
-                        concat!("ProbeX Desktop ", env!("CARGO_PKG_VERSION")),
+                        &format!("ProbeX Desktop {}", crate::shared::APP_VERSION),
                     );
                 });
                 kit::card(

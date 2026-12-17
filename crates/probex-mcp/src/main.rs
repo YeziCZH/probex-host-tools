@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "probex-mcp",
-    version,
+    version = probex_proto::host_version(env!("CARGO_PKG_VERSION")),
     about = "Model Context Protocol (MCP) stdio server for ProbeX direct-USB debugging, RTT, periodic region sampling, ARM/RISC-V, and raw JTAG/cJTAG"
 )]
 struct Cli {

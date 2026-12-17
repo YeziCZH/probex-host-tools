@@ -4,6 +4,8 @@
 
 **ProbeX Desktop**（`probex-desktop`）及其独立的配套烧录应用（**`probex-spi-programmer`** 与 **`probex-fpga-programmer`**）是面向 Windows、macOS 和 Linux 的原生跨平台桌面客户端。插上 ProbeX 调试器后，即可完成探针状态检查、引脚接线核对、MCU / 开发板烧录、SPI NOR 读写、FPGA 烧录、GDB 调试服务、SEGGER RTT 和 USB CDC 串口日志、目标变量实时采样以及 AI Agent MCP 配置。
 
+从下一次发布起，可在三个应用的“关于”页查看或复制发布版本。运行 `probex-desktop --version`、`probex-spi-programmer --version` 或 `probex-fpga-programmer --version` 可在不开启窗口、不连接探针的情况下查询相同版本。
+
 **ProbeX Lite 系列**共用 USB 产品名。按序列号选择探针后，Desktop 根据固件板型显示 HSLink Pro（J1）或 akaLink Lite（J103）的接线。SPI 烧录需要兼容的 SPI 1.3 隧道和实例 0。支持 SPI NOR 的探针不一定具备 FPGA 配置 GPIO。更新固件后请刷新设备。
 
 akaLink Lite 的 SN74LVC1T45 将探针侧 3.3 V 信号转换为目标侧电平。目标侧由 J103.1 的 VTref 供电，调试范围为 1.7–5.0 V。固件上报只读 Auto（`preset_mask=0x0020`，`supports_preset_config=false`），目标侧 `io_mv` 跟随有效的 `vref_mv`。仍上报固定档的旧固件需升级后才能显示自动跟随。

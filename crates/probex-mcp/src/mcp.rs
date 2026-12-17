@@ -243,7 +243,7 @@ impl McpServer {
             },
             "serverInfo": {
                 "name": "probex-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": probex_proto::host_version(env!("CARGO_PKG_VERSION")),
             },
             "instructions": "Direct-USB ProbeX MCP server supporting RISC-V (JTAG, cJTAG OScan1, WCH SDI/RVSWD), ARM CoreSight (SWD/JTAG), HPMicro XPI Flashloader, SEGGER RTT, firmware-timed periodic region dump (0x2D/0x07), ordered CSR/core register batches (0x39/0x09), and raw JTAG/cJTAG OScan1 scan primitives. Start with probex_probe_discover or probex_session_open; session_id is optional when one session is active. For CH32X315 use board=CH32X315, clock_hz=0 and wch_sdi or wch_rvswd. Use context=debug on halt/step or group=debug on register_dump. Do not replay control or writes after a capture error."
         })

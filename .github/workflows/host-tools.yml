@@ -56,6 +56,8 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
       - name: Test host tools
+        env:
+          PROBEX_BUNDLE_VERSION: 9.8.7-rc.1
         run: |
           # The standalone SoftFloat prototype supports x86_64 Linux and MSVC only.
           args=()
@@ -67,6 +69,7 @@ jobs:
           python -c "import hashlib; assert hashlib.file_digest(open('ci-font.otf', 'rb'), 'sha256').hexdigest() == '2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b'"
       - name: Test Desktop
         env:
+          PROBEX_BUNDLE_VERSION: 9.8.7-rc.1
           PROBEX_CJK_FONT: ${{ github.workspace }}/ci-font.otf
         working-directory: desktop
         run: cargo test --locked --features embedded-mcp-http

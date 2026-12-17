@@ -39,7 +39,7 @@ use exit::{Exit, Failure};
 #[command(
     after_help = "Run probex-cli in a terminal to choose a target. For automation, use --non-interactive with a command and connection options."
 )]
-#[command(version)]
+#[command(version = probex_proto::host_version(env!("CARGO_PKG_VERSION")))]
 struct Cli {
     /// Probe USB serial number, BUS:ADDR handle, or `any` for a single probe.
     #[arg(long, global = true, default_value = "any")]

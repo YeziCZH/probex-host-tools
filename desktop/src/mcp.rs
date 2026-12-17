@@ -54,7 +54,7 @@ pub fn check(program: &str, debugger: &str) -> Result<usize, String> {
         send(
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                 "protocolVersion":"2025-03-26","capabilities":{},
-                "clientInfo":{"name":"ProbeX Desktop","version":env!("CARGO_PKG_VERSION")}
+                "clientInfo":{"name":"ProbeX Desktop","version":crate::shared::APP_VERSION}
             }}),
         )?;
         if !read(1)?["capabilities"]["tools"].is_object() {

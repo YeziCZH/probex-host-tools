@@ -613,6 +613,8 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+            // Keep the peer open until the client finishes configuring the socket.
+            server_stream
         });
         let client = DaemonClient::finish_connect(
             client_stream,

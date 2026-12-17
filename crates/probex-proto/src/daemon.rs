@@ -787,6 +787,11 @@ mod tests {
 
     #[test]
     fn policy_intersection_can_only_tighten_permissions() {
+        // Both roots must exist so canonicalization resolves the same prefix.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap();
+        let child = root.join("src").canonicalize().unwrap();
         let left = AgentSafetyPolicy {
             allow_power_control: true,
             max_voltage_mv: 5000,
@@ -796,7 +801,7 @@ mod tests {
                 start: 0x1000,
                 end: 0x3000,
             }]),
-            allowed_artifact_roots: vec![PathBuf::from("/tmp")],
+            allowed_artifact_roots: vec![root],
             ..AgentSafetyPolicy::default()
         };
         let right = AgentSafetyPolicy {
@@ -808,7 +813,7 @@ mod tests {
                 start: 0x2000,
                 end: 0x4000,
             }]),
-            allowed_artifact_roots: vec![PathBuf::from("/tmp/project")],
+            allowed_artifact_roots: vec![child.clone()],
             ..AgentSafetyPolicy::default()
         };
         let strict = left.intersection(&right);
@@ -823,10 +828,7 @@ mod tests {
                 end: 0x3000
             }])
         );
-        assert_eq!(
-            strict.allowed_artifact_roots,
-            vec![PathBuf::from("/tmp/project")]
-        );
+        assert_eq!(strict.allowed_artifact_roots, vec![child]);
     }
 
     #[test]

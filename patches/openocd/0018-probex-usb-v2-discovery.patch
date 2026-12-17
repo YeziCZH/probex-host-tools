@@ -1,0 +1,224 @@
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index 1d0f7ea..b21cacd 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -27,6 +27,9 @@ enum hpm_prober_feature {
+ 
+ #define HPM_MAX_PAYLOAD 8180
+ #define HPM_FRAME_HEADER 8U
++/* Round the USB read buffer up to a whole packet at both supported speeds. */
++#define HPM_USB_READ_BYTES 8192U
++#define HPM_TRANSPORT_RECORD_BYTES 24U
+ #define HPM_EP_OUT 0x02
+ #define HPM_EP_IN 0x81
+ #define HPM_RAW_LEGACY_BITS 2048
+@@ -41,6 +44,7 @@ enum hpm_prober_feature {
+ static struct libusb_device_handle *device;
+ static unsigned int packet_size;
+ static unsigned int max_payload = HPM_MAX_PAYLOAD;
++static unsigned int max_response_payload = HPM_MAX_PAYLOAD;
+ static unsigned int raw_max_bits = HPM_RAW_LEGACY_BITS;
+ static int failure;
+ static int actual_khz = 1000;
+@@ -128,22 +132,27 @@ io_error:
+ 
+ static int hpm_prober_receive(uint8_t tunnel, uint8_t opcode, uint8_t *reply, unsigned int *reply_size)
+ {
+-	uint8_t frame[HPM_FRAME_HEADER + HPM_MAX_PAYLOAD];
+-	int transferred;
+-	int ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame, sizeof(frame),
+-		LIBUSB_TIMEOUT_MS, &transferred);
+-	if (ret != ERROR_OK || transferred < (int)HPM_FRAME_HEADER)
+-		goto io_error;
+-	const unsigned int body = buf_get_u32(frame + 4, 0, 16);
++	uint8_t frame[HPM_USB_READ_BYTES];
++	unsigned int received = 0;
++	unsigned int expected = HPM_FRAME_HEADER;
++	do {
++		int transferred;
++		int ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame + received,
++				sizeof(frame) - received, LIBUSB_TIMEOUT_MS, &transferred);
++		if (ret != ERROR_OK || transferred <= 0)
++			goto io_error;
++		received += transferred;
++		if (received >= HPM_FRAME_HEADER)
++			expected = HPM_FRAME_HEADER + buf_get_u32(frame + 4, 0, 16);
++	} while (received < expected && expected <= HPM_FRAME_HEADER + max_response_payload);
++	const unsigned int body = expected - HPM_FRAME_HEADER;
++	if (expected != received || body > max_response_payload)
++		goto malformed;
+ 	const uint8_t status = frame[7];
+ 	if (!reply_count || buf_get_u32(frame + 2, 0, 16) != reply_tags[reply_head] ||
+ 			frame[0] != hpm_wire_tunnel(tunnel) || frame[6] != opcode ||
+-			status > 0x0f || frame[1] != (status ? 5 : 1) ||
+-			body + HPM_FRAME_HEADER != (unsigned int)transferred || body + 2 > *reply_size) {
+-		LOG_ERROR("hpm_probex: malformed V2 response; reconnect the probe");
+-		failure = 1;
+-		return ERROR_FAIL;
+-	}
++			status > 0x0f || frame[1] != (status ? 5 : 1))
++		goto malformed;
+ 	reply_head = (reply_head + 1U) % ARRAY_SIZE(reply_tags);
+ 	reply_count--;
+ 	if (status != 0) {
+@@ -152,6 +161,8 @@ static int hpm_prober_receive(uint8_t tunnel, uint8_t opcode, uint8_t *reply, un
+ 		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x", tunnel, opcode, status);
+ 		return ERROR_FAIL;
+ 	}
++	if (body + 2 > *reply_size)
++		goto malformed;
+ 	reply[0] = opcode;
+ 	reply[1] = status;
+ 	memcpy(reply + 2, frame + HPM_FRAME_HEADER, body);
+@@ -163,6 +174,10 @@ static int hpm_prober_receive(uint8_t tunnel, uint8_t opcode, uint8_t *reply, un
+ 		capabilities_known[1] = true;
+ 	}
+ 	return ERROR_OK;
++malformed:
++	LOG_ERROR("hpm_probex: malformed V2 response; reconnect the probe");
++	failure = 1;
++	return ERROR_FAIL;
+ io_error:
+ 	LOG_ERROR("hpm_probex: USB read failed or was short; reconnect the probe");
+ 	failure = 1;
+@@ -1297,10 +1312,10 @@ static int hpm_configure_transport(uint8_t type, uint32_t hz, uint32_t *actual)
+ 	uint8_t rep[14];
+ 	unsigned int n = sizeof(rep);
+ 	if (hpm_prober_exchange(0, req, sizeof(req), rep, &n) != ERROR_OK ||
+-			n != sizeof(rep) || rep[2] != type)
++			n != sizeof(rep) || rep[2] != type || rep[3] || rep[4] || rep[5])
+ 		return ERROR_FAIL;
+ 	*actual = buf_get_u32(rep + 10, 0, 32);
+-	return ERROR_OK;
++	return *actual ? ERROR_OK : ERROR_FAIL;
+ }
+ 
+ static int hpm_wch_switch_from_sdi(void)
+@@ -1381,28 +1396,56 @@ static int hpm_speed_div(int speed, int *khz)
+ }
+ static void hpm_log_sequence_clocks(const char *transport, const uint8_t *bitmap)
+ {
+-	/* Each setting can take up to five characters, including its separator. */
+-	char rates[sizeof("<1") + HPM_SEQUENCE_CLOCK_MAX_MHZ * 5U] = "";
++	static const unsigned int sub_mhz_khz[] = {100, 125, 200, 250, 300, 400,
++		500, 600, 700, 750, 800, 900};
++	char rates[8U * (HPM_SEQUENCE_CLOCK_MAX_MHZ + ARRAY_SIZE(sub_mhz_khz))] = "";
+ 	size_t used = 0;
+-	if (buf_get_u32(bitmap, 0, 1)) {
+-		memcpy(rates, "<1", sizeof("<1"));
+-		used = sizeof("<1") - 1;
+-	}
+-	for (unsigned int mhz = 1; mhz <= HPM_SEQUENCE_CLOCK_MAX_MHZ; mhz++) {
+-		if (!buf_get_u32(bitmap, mhz, 1))
++	for (unsigned int i = 0; i < ARRAY_SIZE(sub_mhz_khz) + HPM_SEQUENCE_CLOCK_MAX_MHZ; i++) {
++		const bool sub_mhz = i < ARRAY_SIZE(sub_mhz_khz);
++		const unsigned int bit = sub_mhz ? 101U + i : i - ARRAY_SIZE(sub_mhz_khz) + 1U;
++		if (!buf_get_u32(bitmap, bit, 1))
+ 			continue;
+-		int length = snprintf(rates + used, sizeof(rates) - used,
+-				"%s%u", used ? ", " : "", mhz);
++		const unsigned int khz = sub_mhz ? sub_mhz_khz[i] : 1000U * bit;
++		int length = snprintf(rates + used, sizeof(rates) - used, "%s%u", used ? ", " : "", khz);
+ 		if (length < 0 || (size_t)length >= sizeof(rates) - used)
+ 			return;
+ 		used += length;
+ 	}
+ 	if (used)
+-		LOG_INFO("hpm_probex: supported %s sequence clocks (MHz) %s", transport, rates);
++		LOG_INFO("hpm_probex: supported %s sequence clocks (kHz) %s", transport, rates);
+ 	else
+ 		LOG_INFO("hpm_probex: %s sequence clocks unavailable", transport);
+ }
+ 
++static int hpm_check_transport(void)
++{
++	const uint8_t kind = transport_is_dapdirect_swd() ? 3 :
++		transport_is_dapdirect_jtag() ? 4 : transport_type;
++	const uint8_t request = 0x20;
++	uint8_t reply[HPM_MAX_PAYLOAD + 2U];
++	unsigned int length = sizeof(reply);
++	if (hpm_prober_exchange(0, &request, 1, reply, &length) != ERROR_OK)
++		return ERROR_FAIL;
++	if (length < 6U || reply[3] || reply[4] || reply[5] ||
++			length != 6U + reply[2] * HPM_TRANSPORT_RECORD_BYTES) {
++		LOG_ERROR("hpm_probex: malformed debug transport list");
++		return ERROR_FAIL;
++	}
++	bool available = false, sdi_available = false;
++	for (unsigned int offset = 6U; offset < length; offset += HPM_TRANSPORT_RECORD_BYTES) {
++		const uint8_t *entry = reply + offset;
++		if (entry[0] == kind)
++			available = entry[1] == 1;
++		if (entry[0] == 5)
++			sdi_available = entry[1] == 1;
++	}
++	if (!available || (wch_from_sdi && !sdi_available)) {
++		LOG_ERROR("hpm_probex: firmware does not offer the requested debug transport (kind %u)", kind);
++		return ERROR_FAIL;
++	}
++	return ERROR_OK;
++}
++
+ static int hpm_init(void)
+ {
+ 	bitbang_interface = raw_mode ? &hpm_raw_bitbang : NULL;
+@@ -1427,6 +1470,7 @@ static int hpm_init(void)
+ 	configured_hz = 0;
+ 	memset(capabilities_known, 0, sizeof(capabilities_known));
+ 	max_payload = HPM_MAX_PAYLOAD;
++	max_response_payload = HPM_MAX_PAYLOAD;
+ 
+ 	if (jtag_libusb_open(vids, pids, NULL, &device, NULL) != ERROR_OK) {
+ 		LOG_ERROR("hpm_probex: cannot open probe");
+@@ -1444,7 +1488,7 @@ static int hpm_init(void)
+ 	}
+ 	packet_size = ps;
+ 	/* Discard replies left by a previous host before establishing the session. */
+-	uint8_t discard[HPM_MAX_PAYLOAD + 4];
++	uint8_t discard[HPM_USB_READ_BYTES];
+ 	int transferred;
+ 	while (libusb_bulk_transfer(device, HPM_EP_IN, discard, sizeof(discard),
+ 			&transferred, 10) == 0 && transferred > 0) {
+@@ -1455,15 +1499,28 @@ static int hpm_init(void)
+ 	uint8_t hello[] = { 1, 2, 2, 0, 0xf4, 0x1f };
+ 	uint8_t rep[32];
+ 	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(0, hello, sizeof(hello), rep, &n) != ERROR_OK || n != 15 || rep[2] != 2 ||
++	if (hpm_prober_exchange(0, hello, sizeof(hello), rep, &n) != ERROR_OK || n != 15 || rep[2] != 2 || rep[4] != 0 ||
+ 			(rep[5] | (rep[6] << 8)) < 64) {
+ 		LOG_ERROR("hpm_probex: incompatible protocol or payload limit");
+ 		goto release;
+ 	}
+-	max_payload = rep[5] | (rep[6] << 8);
+-	if (max_payload > HPM_MAX_PAYLOAD) {
+-		max_payload = HPM_MAX_PAYLOAD;
++	const unsigned int hello_limit = MIN(HPM_MAX_PAYLOAD, buf_get_u32(rep + 5, 0, 16));
++	const uint8_t get_limits = 0x05;
++	n = sizeof(rep);
++	if (hpm_prober_exchange(0, &get_limits, 1, rep, &n) != ERROR_OK || n != 8) {
++		LOG_ERROR("hpm_probex: could not read V2 payload limits");
++		goto release;
++	}
++	const unsigned int request_limit = buf_get_u32(rep + 2, 0, 16);
++	const unsigned int response_limit = buf_get_u32(rep + 4, 0, 16);
++	max_response_payload = MIN(hello_limit, response_limit);
++	max_payload = MIN(max_response_payload, request_limit);
++	if (max_payload < 64 || !rep[6]) {
++		LOG_ERROR("hpm_probex: unusable V2 payload or response window");
++		goto release;
+ 	}
++	if (hpm_check_transport() != ERROR_OK)
++		goto release;
+ 	if (raw_mode && hpm_uses_wch()) {
+ 		LOG_ERROR("hpm_probex: WCH transports require direct DMI mode");
+ 		goto release;
+@@ -1496,7 +1553,8 @@ static int hpm_init(void)
+ 			LOG_ERROR("hpm_probex: firmware does not support raw cJTAG cycles");
+ 			goto release;
+ 		}
+-		if (failure) {
++		if (failure || (!raw_sequence_supported && !raw_packed_supported)) {
++			LOG_ERROR("hpm_probex: firmware does not advertise raw scans");
+ 			goto release;
+ 		}
+ 		LOG_INFO("hpm_probex: raw JTAG %s", raw_sequence_supported ?

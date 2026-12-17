@@ -1,0 +1,16 @@
+Subject: [PATCH] link the macOS SDK zlib for the portable XVC build
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -839,7 +839,10 @@
+ 	add_definitions("-DENABLE_USB_SCAN=1")
+ endif()
+ 
+-if (NOT USE_PKGCONFIG AND DEFINED ZLIB_DIR)
++if (APPLE AND NOT USE_PKGCONFIG)
++	target_link_libraries(openFPGALoader z)
++	add_definitions(-DHAS_ZLIB=1)
++elseif (NOT USE_PKGCONFIG AND DEFINED ZLIB_DIR)
+ 	find_package(ZLIB CONFIG REQUIRED COMPONENTS static)
+ 	target_link_libraries(openFPGALoader ZLIB::ZLIBSTATIC)
+ 	add_definitions(-DHAS_ZLIB=1)

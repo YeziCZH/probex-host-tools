@@ -1,0 +1,964 @@
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+index 1f6cf02..6cc25dc 100644
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -473,8 +473,9 @@ pub struct RiscvCommunicationInterfaceState {
+     supports_autoexec: bool,
+ 
+     /// Extra JTAG idle clocks learned after autoexec busy responses.
+-    progbuf_read_idle: u8,
+-    progbuf_write_idle: u8,
++    /// A wide count is needed when faster clocks exceed 255 cycles.
++    progbuf_read_idle: u16,
++    progbuf_write_idle: u16,
+     progbuf_multi_read_idle: u8,
+     progbuf_multi_write_idle: u8,
+ 
+@@ -2086,6 +2087,17 @@ impl<'state> RiscvCommunicationInterface<'state> {
+         Ok(())
+     }
+ 
++    fn next_progbuf_idle(&self, old: u16) -> u16 {
++        let max = self.dtm.max_repeated_idle();
++        // Finer steps reduce overshoot of the compact packet's idle limit.
++        let step = if max > u16::from(u8::MAX) {
++            old / 2
++        } else {
++            old
++        };
++        old.saturating_add(step).saturating_add(1).min(max)
++    }
++
+     fn read_multiple_autoexec<V: RiscvValue32>(
+         &mut self,
+         address: u64,
+@@ -2115,7 +2127,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+             let batch_len = batch_end - out_idx;
+ 
+             let result_idxs = if self.dtm.supports_abstract_batching() {
+-                self.dtm.schedule_read_repeated(
++                self.dtm.schedule_read_repeated_wide(
+                     Data0::ADDRESS_OFFSET,
+                     batch_len,
+                     self.state.progbuf_read_idle,
+@@ -2158,7 +2170,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+                     let old_delay = self.state.progbuf_read_idle;
+-                    self.state.progbuf_read_idle = old_delay.saturating_mul(2).saturating_add(1);
++                    self.state.progbuf_read_idle = self.next_progbuf_idle(old_delay);
+                     if reliable == out_idx && self.state.progbuf_read_idle == old_delay {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+@@ -2872,7 +2884,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                     .iter()
+                     .map(|value| (*value).into())
+                     .collect();
+-                self.dtm.schedule_write_repeated(
++                self.dtm.schedule_write_repeated_wide(
+                     Data0::ADDRESS_OFFSET,
+                     &values,
+                     self.state.progbuf_write_idle,
+@@ -2910,7 +2922,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                     }
+ 
+                     let old_delay = self.state.progbuf_write_idle;
+-                    self.state.progbuf_write_idle = old_delay.saturating_mul(2).saturating_add(1);
++                    self.state.progbuf_write_idle = self.next_progbuf_idle(old_delay);
+                     if written == index && old_delay == self.state.progbuf_write_idle {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+index d13cae9..331d8d5 100644
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -44,6 +44,8 @@ struct DtmState {
+ pub struct JtagDtmBuilder<'f> {
+     chain: JtagChain<'f>,
+     idle_floor: u8,
++    idle_extra: u8,
++    wide_abstract_idle: bool,
+ }
+ 
+ impl<'f> JtagDtmBuilder<'f> {
+@@ -52,12 +54,24 @@ impl<'f> JtagDtmBuilder<'f> {
+         Self {
+             chain: JtagChain::new(probe),
+             idle_floor: 0,
++            idle_extra: 0,
++            wide_abstract_idle: false,
+         }
+     }
+     pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
+         self.idle_floor = idle_floor;
+         self
+     }
++
++    pub(crate) fn with_idle_extra(mut self, idle_extra: u8) -> Self {
++        self.idle_extra = idle_extra;
++        self
++    }
++
++    pub(crate) fn with_wide_abstract_idle(mut self, enabled: bool) -> Self {
++        self.wide_abstract_idle = enabled;
++        self
++    }
+ }
+ 
+ impl<'probe> RiscvInterfaceBuilder<'probe> for JtagDtmBuilder<'probe> {
+@@ -76,6 +90,8 @@ impl<'probe> RiscvInterfaceBuilder<'probe> for JtagDtmBuilder<'probe> {
+ 
+         let mut dtm = JtagDtm::new(self.chain, dtm_state);
+         dtm.idle_floor = self.idle_floor;
++        dtm.idle_extra = self.idle_extra;
++        dtm.wide_abstract_idle = self.wide_abstract_idle;
+         Ok(RiscvCommunicationInterface::new(
+             Box::new(dtm),
+             &mut state.interface_state,
+@@ -112,6 +128,8 @@ pub struct JtagDtm<'probe> {
+     probe: JtagChain<'probe>,
+     state: &'probe mut DtmState,
+     idle_floor: u8,
++    idle_extra: u8,
++    wide_abstract_idle: bool,
+ }
+ 
+ impl<'probe> JtagDtm<'probe> {
+@@ -120,6 +138,8 @@ impl<'probe> JtagDtm<'probe> {
+             probe,
+             state,
+             idle_floor: 0,
++            idle_extra: 0,
++            wide_abstract_idle: false,
+         }
+     }
+ 
+@@ -182,17 +202,26 @@ impl<'probe> JtagDtm<'probe> {
+     fn schedule_dmi_register_access_with_idle(
+         &mut self,
+         op: DmiOperation,
+-        extra_idle: u8,
++        extra_idle: u16,
+     ) -> Result<Handle<CommandResult>, RiscvError> {
+         let bytes = op.to_byte_batch();
+ 
+         let bit_size = self.state.abits + DMI_ADDRESS_BIT_OFFSET;
+ 
++        let idle_cycles = if self.wide_abstract_idle {
++            u16::from(self.state.idle_cycles).saturating_add(extra_idle)
++        } else {
++            u16::from(
++                self.state
++                    .idle_cycles
++                    .saturating_add(extra_idle.min(255) as u8),
++            )
++        };
+         let handle = self.state.queued_commands.schedule(JtagWriteCommand {
+             data: JtagWriteData {
+                 address: DMI_ADDRESS,
+                 data: BitSequence::from_bytes(&bytes, bit_size as usize),
+-                idle_cycles: self.state.idle_cycles.saturating_add(extra_idle) as u32,
++                idle_cycles: idle_cycles.into(),
+             },
+             transform: |_, result| Self::transform_dmi_result(result).map(CommandResult::U32),
+         });
+@@ -319,7 +348,9 @@ impl DtmAccess for JtagDtm<'_> {
+         }
+ 
+         // Setup the number of idle cycles between JTAG accesses
+-        self.state.idle_cycles = (idle_cycles as u8).max(self.idle_floor);
++        self.state.idle_cycles = (idle_cycles as u8)
++            .saturating_add(self.idle_extra)
++            .max(self.idle_floor);
+         self.state.abits = abits;
+ 
+         Ok(())
+@@ -394,11 +425,28 @@ impl DtmAccess for JtagDtm<'_> {
+         self.schedule_dmi_register_access(DmiOperation::NoOp)
+     }
+ 
++    fn max_repeated_idle(&self) -> u16 {
++        if self.wide_abstract_idle {
++            u16::MAX - u16::from(self.state.idle_cycles)
++        } else {
++            u8::MAX.into()
++        }
++    }
++
+     fn schedule_read_repeated(
+         &mut self,
+         address: u64,
+         count: usize,
+         extra_idle: u8,
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        self.schedule_read_repeated_wide(address, count, extra_idle.into())
++    }
++
++    fn schedule_read_repeated_wide(
++        &mut self,
++        address: u64,
++        count: usize,
++        extra_idle: u16,
+     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+         if count == 0 {
+             return Ok(Vec::new());
+@@ -431,14 +479,15 @@ impl DtmAccess for JtagDtm<'_> {
+             DmiOperation::Read {
+                 address: first_address,
+             },
+-            first_idle,
++            first_idle.into(),
+         )?;
+         self.state.pipelined = true;
+         let mut results = Vec::with_capacity(requests.len());
+         for &(address, idle) in rest {
+-            results.push(
+-                self.schedule_dmi_register_access_with_idle(DmiOperation::Read { address }, idle)?,
+-            );
++            results.push(self.schedule_dmi_register_access_with_idle(
++                DmiOperation::Read { address },
++                idle.into(),
++            )?);
+         }
+         results.push(self.schedule_dmi_register_access(DmiOperation::NoOp)?);
+         Ok(results)
+@@ -451,7 +500,7 @@ impl DtmAccess for JtagDtm<'_> {
+         for &(address, value, idle) in requests {
+             self.schedule_dmi_register_access_with_idle(
+                 DmiOperation::Write { address, value },
+-                idle,
++                idle.into(),
+             )?;
+         }
+         self.schedule_dmi_register_access(DmiOperation::NoOp)?;
+@@ -464,6 +513,15 @@ impl DtmAccess for JtagDtm<'_> {
+         address: u64,
+         values: &[u32],
+         extra_idle: u8,
++    ) -> Result<(), RiscvError> {
++        self.schedule_write_repeated_wide(address, values, extra_idle.into())
++    }
++
++    fn schedule_write_repeated_wide(
++        &mut self,
++        address: u64,
++        values: &[u32],
++        extra_idle: u16,
+     ) -> Result<(), RiscvError> {
+         if values.is_empty() {
+             return Ok(());
+@@ -1232,11 +1290,12 @@ mod tests {
+                                     self.response = if self.sticky { 3 } else { 0 };
+                                 }
+                             }
+-                            TapState::ShiftDr
+-                                if self.ir == DTMCS_ADDRESS && bits & (1 << 16) != 0 =>
+-                            {
+-                                self.sticky = false;
+-                                self.response = 0;
++                            TapState::ShiftDr if self.ir == DTMCS_ADDRESS => {
++                                response = 0x7071; // v0.13, 7 address bits, 7 idle clocks
++                                if bits & (1 << 16) != 0 {
++                                    self.sticky = false;
++                                    self.response = 0;
++                                }
+                             }
+                             _ => {}
+                         }
+@@ -1250,6 +1309,63 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn dtmcs_idle_is_added_before_the_existing_floor() {
++        for (extra, floor, expected) in [(0, 0, 7), (8, 0, 15), (8, 24, 24)] {
++            let mut probe = DmiProbe::new(usize::MAX);
++            let mut state = DtmState::default();
++            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++            dtm.idle_extra = extra;
++            dtm.idle_floor = floor;
++            dtm.init().unwrap();
++            assert_eq!(dtm.state.idle_cycles, expected);
++            assert_eq!(dtm.state.abits, 7);
++        }
++    }
++
++    #[test]
++    fn repeated_dmi_requests_preserve_idle_counts_above_255() {
++        let mut probe = DmiProbe::new(usize::MAX);
++        let mut state = DtmState {
++            abits: 7,
++            idle_cycles: 15,
++            ..Default::default()
++        };
++        {
++            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++            dtm.wide_abstract_idle = true;
++            let handles = dtm.schedule_read_repeated_wide(4, 2, 314).unwrap();
++            for handle in handles {
++                assert_eq!(
++                    dtm.read_deferred_result(handle).unwrap().into_u32(),
++                    0xa500_0004
++                );
++            }
++            dtm.schedule_write_repeated_wide(4, &[1, 2], 314).unwrap();
++            dtm.execute().unwrap();
++        }
++        assert_eq!(probe.max_idle, 329);
++        assert_eq!(probe.reads, [4, 4]);
++        assert_eq!(probe.writes, [(4, 1), (4, 2)]);
++    }
++
++    #[test]
++    fn legacy_repeated_idle_keeps_eight_bit_saturation() {
++        let mut probe = DmiProbe::new(usize::MAX);
++        let mut state = DtmState {
++            abits: 7,
++            idle_cycles: 15,
++            ..Default::default()
++        };
++        {
++            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++            assert_eq!(dtm.max_repeated_idle(), 255);
++            dtm.schedule_write_repeated(4, &[1, 2], 250).unwrap();
++            dtm.execute().unwrap();
++        }
++        assert_eq!(probe.max_idle, 255);
++    }
++
+     #[test]
+     fn dmi_busy_retries_the_request_and_preserves_previous_read() {
+         let mut probe = DmiProbe::new(2);
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+index 186fbd2..bcfbce8 100644
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -65,6 +65,37 @@ pub trait DtmAccess: fmt::Debug {
+         (0..count).map(|_| self.schedule_read(address)).collect()
+     }
+ 
++    /// Maximum idle clocks supported between repeated abstract commands.
++    fn max_repeated_idle(&self) -> u16 {
++        u8::MAX.into()
++    }
++
++    /// Schedule repeated reads with an extended idle count.
++    fn schedule_read_repeated_wide(
++        &mut self,
++        address: u64,
++        count: usize,
++        extra_idle: u16,
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        let idle = u8::try_from(extra_idle).map_err(|_| {
++            DebugProbeError::Other("DTM repeated-read idle count exceeds its limit".into())
++        })?;
++        self.schedule_read_repeated(address, count, idle)
++    }
++
++    /// Schedule repeated writes with an extended idle count.
++    fn schedule_write_repeated_wide(
++        &mut self,
++        address: u64,
++        values: &[u32],
++        extra_idle: u16,
++    ) -> Result<(), RiscvError> {
++        let idle = u8::try_from(extra_idle).map_err(|_| {
++            DebugProbeError::Other("DTM repeated-write idle count exceeds its limit".into())
++        })?;
++        self.schedule_write_repeated(address, values, idle)
++    }
++
+     /// Whether repeated abstract-command triggers can be batched with idle clocks.
+     fn supports_abstract_batching(&self) -> bool {
+         false
+diff --git a/probe-rs/src/probe/hpmprobe/jtag.rs b/probe-rs/src/probe/hpmprobe/jtag.rs
+index 769a15f..78257d7 100644
+--- a/probe-rs/src/probe/hpmprobe/jtag.rs
++++ b/probe-rs/src/probe/hpmprobe/jtag.rs
+@@ -1,11 +1,13 @@
+ //! Native Probe X JTAG sequence packets.
+ 
+-use bitvec::{order::Lsb0, slice::BitSlice, store::BitStore, vec::BitVec, view::BitView};
++use bitvec::{
++    field::BitField, order::Lsb0, slice::BitSlice, store::BitStore, vec::BitVec, view::BitView,
++};
+ 
+ use super::{HpmProbe, HpmProbeTransport, protocol};
+ use crate::probe::{
+-    BatchExecutionError, DebugProbeError, JtagBatch, JtagChainAccess, JtagChainState, JtagProbe,
+-    Results, TapState,
++    BatchExecutionError, BitSequence, DebugProbeError, JtagBatch, JtagChainAccess, JtagChainState,
++    JtagProbe, Results, TapState,
+     jtag::{Step, distribute_captures, tms_runs, walk_batch},
+ };
+ 
+@@ -30,6 +32,27 @@ impl Packet {
+             last: None,
+         }
+     }
++
++    fn dr41() -> Self {
++        Self {
++            request: vec![protocol::JTAG_DR41_BATCH, 0, 0, 0],
++            captures: Vec::new(),
++            reply_len: 2,
++            clocks: 0,
++            records: 0,
++            last: None,
++        }
++    }
++
++    fn push_dr41(&mut self, data: &BitSequence, capture: bool, idle: u16) {
++        let bits = data.as_bits().load_le::<u64>().to_le_bytes();
++        self.request.extend_from_slice(&bits[..6]);
++        self.request.extend_from_slice(&idle.to_le_bytes());
++        self.captures.push(if capture { 41 } else { 0 });
++        self.records += 1;
++        self.request[2..4].copy_from_slice(&(self.records as u16).to_le_bytes());
++        self.reply_len += 6;
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -130,6 +153,170 @@ impl Encoder {
+         }
+         Ok(())
+     }
++
++    fn push_step(&mut self, step: &Step<'_>) -> Result<(), DebugProbeError> {
++        match step {
++            Step::Tms { path, tdi, .. } => {
++                for (tms, count) in tms_runs(path) {
++                    self.push(tms, false, &BitVec::<usize, Lsb0>::repeat(*tdi, count))?;
++                }
++            }
++            Step::Shift {
++                data,
++                exit,
++                capture,
++            } => {
++                let bits = data.as_bits();
++                let normal = bits.len() - usize::from(*exit);
++                self.push(false, *capture, &bits[..normal])?;
++                if *exit {
++                    self.push(true, *capture, &bits[normal..])?;
++                }
++            }
++            Step::Clock { count, tms } => {
++                let mut remaining = *count as usize;
++                while remaining != 0 {
++                    let count = remaining.min(64);
++                    self.push(*tms, false, &BitVec::<usize, Lsb0>::repeat(false, count))?;
++                    remaining -= count;
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++/* A DR41 packet is equivalent only for the complete Idle -> Shift-DR ->
++ * Idle path. Keep the original sequence for all other TAP operations. */
++fn dr41_scan<'a>(
++    steps: &'a [Step<'a>],
++    index: usize,
++) -> Option<(&'a BitSequence, bool, u16, usize)> {
++    match steps.get(index)? {
++        Step::Tms {
++            path,
++            tdi: false,
++            target: TapState::ShiftDr,
++        } if *path == [true, false, false] => {}
++        _ => return None,
++    }
++    let (data, capture) = match steps.get(index + 1)? {
++        Step::Shift {
++            data,
++            exit: true,
++            capture,
++        } if data.len() == 41 => (*data, *capture),
++        _ => return None,
++    };
++    match steps.get(index + 2)? {
++        Step::Tms {
++            path,
++            tdi: false,
++            target: TapState::RunTestIdle,
++        } if *path == [true, false] => {}
++        _ => return None,
++    }
++    let mut idle = 0u32;
++    let mut next = index + 3;
++    while let Some(Step::Clock { count, tms: false }) = steps.get(next) {
++        idle = idle.checked_add(*count)?;
++        if idle > 512 {
++            return None;
++        }
++        next += 1;
++    }
++    Some((data, capture, idle as u16, next))
++}
++
++fn encode_dr41_batch(
++    start: TapState,
++    batch: &JtagBatch,
++    max_payload: usize,
++    max_clocks: usize,
++) -> Result<(TapState, Vec<Action>), DebugProbeError> {
++    let max_scans = 256
++        .min(max_payload.saturating_sub(4) / 8)
++        .min(max_payload.saturating_sub(2) / 6);
++    if max_scans == 0 {
++        return encode_batch(
++            start,
++            batch,
++            max_payload,
++            max_clocks,
++            HpmProbeTransport::Jtag,
++        );
++    }
++    let mut state = start;
++    let mut steps = Vec::new();
++    walk_batch(&mut state, batch, |step| {
++        steps.push(step);
++        Ok(())
++    })?;
++    let mut encoder = Encoder::new(max_payload, max_clocks);
++    let mut packed: Option<Packet> = None;
++    let mut index = 0;
++    while index < steps.len() {
++        if let Some((data, capture, idle, next)) = dr41_scan(&steps, index) {
++            encoder.flush();
++            if packed
++                .as_ref()
++                .is_some_and(|packet| packet.records == max_scans)
++            {
++                encoder.actions.push(Action::Packet(packed.take().unwrap()));
++            }
++            packed
++                .get_or_insert_with(Packet::dr41)
++                .push_dr41(data, capture, idle);
++            index = next;
++        } else {
++            if let Some(packet) = packed.take() {
++                encoder.actions.push(Action::Packet(packet));
++            }
++            encoder.push_step(&steps[index])?;
++            index += 1;
++        }
++    }
++    if let Some(packet) = packed {
++        encoder.actions.push(Action::Packet(packet));
++    }
++    encoder.flush();
++    Ok((state, encoder.actions))
++}
++
++fn packet_cost(actions: &[Action]) -> (usize, usize) {
++    (
++        actions.len(),
++        actions
++            .iter()
++            .map(|action| match action {
++                Action::Packet(packet) => packet.request.len() + packet.reply_len,
++                Action::Reacquire => 0,
++            })
++            .sum(),
++    )
++}
++
++// A long uninterrupted run of captured scans cannot fit in fewer sequence
++// packets: every scan needs at least six sequence records. Avoid building
++// that expensive encoding just to discard it for the compact form.
++fn long_captured_dr41_run(actions: &[Action]) -> bool {
++    let mut prefix_packets = 0;
++    let mut in_run = false;
++    let mut scans = 0;
++    for action in actions {
++        match action {
++            Action::Packet(packet) if packet.request[0] == protocol::JTAG_DR41_BATCH => {
++                if packet.captures.iter().any(|&capture| capture != 41) {
++                    return false;
++                }
++                in_run = true;
++                scans += packet.records;
++            }
++            Action::Packet(_) if !in_run => prefix_packets += 1,
++            _ => return false,
++        }
++    }
++    prefix_packets <= 1 && scans >= 64
+ }
+ 
+ fn encode_batch(
+@@ -226,6 +413,14 @@ fn raw_jtag_clock_limit(
+     Ok(clocks.min(255 * 64))
+ }
+ 
++fn raw_dr41_supported(info: &[u8], physical_transport: HpmProbeTransport) -> bool {
++    info.len() >= 10
++        && info[2] == 1
++        && info[3] >= 4
++        && physical_transport == HpmProbeTransport::Jtag
++        && u32::from_le_bytes(info[6..10].try_into().unwrap()) & protocol::JTAG_CAP_DR41_BATCH != 0
++}
++
+ fn raw_sequence_frequencies(
+     base: &[u8],
+     reply: &[u8],
+@@ -264,10 +459,16 @@ fn execute_actions(
+             }
+             let mut offset = 2;
+             for &length in &packet.captures {
+-                let bytes = length.div_ceil(8);
+-                captured.extend_from_bitslice(
+-                    &response[offset..offset + bytes].view_bits::<Lsb0>()[..length],
+-                );
++                let bytes = if packet.request[0] == protocol::JTAG_DR41_BATCH {
++                    6
++                } else {
++                    length.div_ceil(8)
++                };
++                if length != 0 {
++                    captured.extend_from_bitslice(
++                        &response[offset..offset + bytes].view_bits::<Lsb0>()[..length],
++                    );
++                }
+                 offset += bytes;
+             }
+         }
+@@ -285,6 +486,7 @@ impl HpmProbe {
+             .exchange(protocol::TUNNEL_JTAG, &[protocol::JTAG_GET_INTERFACE_INFO])?;
+         self.jtag_max_clocks = raw_jtag_clock_limit(&info, physical_transport)?;
+         let capabilities = u32::from_le_bytes(info[6..10].try_into().unwrap());
++        self.jtag_dr41_batch = raw_dr41_supported(&info, physical_transport);
+         if capabilities & protocol::JTAG_CAP_SEQUENCE_FREQUENCIES != 0 {
+             let reply = self.transport.exchange(
+                 protocol::TUNNEL_JTAG,
+@@ -340,19 +542,52 @@ impl JtagProbe for HpmProbe {
+                 "Probe X JTAG state is unknown; reconnect".into(),
+             )));
+         }
+-        let (state, actions) = encode_batch(
+-            self.jtag_state.tap_state,
+-            batch,
+-            self.transport.max_payload(),
+-            self.jtag_max_clocks,
+-            self.physical_transport,
+-        )
+-        .map_err(failed)?;
++        let (state, actions) =
++            if self.jtag_dr41_batch && self.physical_transport == HpmProbeTransport::Jtag {
++                let (packed_state, packed) = encode_dr41_batch(
++                    self.jtag_state.tap_state,
++                    batch,
++                    self.transport.max_payload(),
++                    self.jtag_max_clocks,
++                )
++                .map_err(failed)?;
++                if long_captured_dr41_run(&packed) {
++                    (packed_state, packed)
++                } else {
++                    let (state, ordinary) = encode_batch(
++                        self.jtag_state.tap_state,
++                        batch,
++                        self.transport.max_payload(),
++                        self.jtag_max_clocks,
++                        self.physical_transport,
++                    )
++                    .map_err(failed)?;
++                    debug_assert_eq!(state, packed_state);
++                    if packet_cost(&packed) < packet_cost(&ordinary) {
++                        (packed_state, packed)
++                    } else {
++                        (state, ordinary)
++                    }
++                }
++            } else {
++                encode_batch(
++                    self.jtag_state.tap_state,
++                    batch,
++                    self.transport.max_payload(),
++                    self.jtag_max_clocks,
++                    self.physical_transport,
++                )
++                .map_err(failed)?
++            };
+         let captured = execute_actions(&actions, |action| match action {
+-            Action::Packet(packet) => self
+-                .transport
+-                .exchange(protocol::TUNNEL_JTAG, &packet.request)
+-                .map_err(Into::into),
++            Action::Packet(packet) => {
++                if packet.request[0] == protocol::JTAG_DR41_BATCH {
++                    tracing::debug!("Probe X compact DR41 packet: {} scans", packet.records);
++                }
++                self.transport
++                    .exchange(protocol::TUNNEL_JTAG, &packet.request)
++                    .map_err(Into::into)
++            }
+             Action::Reacquire => {
+                 self.reacquire_cjtag()?;
+                 Ok(Vec::new())
+@@ -415,6 +650,183 @@ mod tests {
+         assert!(raw_jtag_clock_limit(&info[..9], HpmProbeTransport::Jtag).is_err());
+     }
+ 
++    #[test]
++    fn compact_dr41_requires_qualified_jtag_firmware() {
++        let mut info = [1, 0, 1, 4, 0xff, 0xff, 0, 0, 0, 0];
++        info[6..10].copy_from_slice(&protocol::JTAG_CAP_DR41_BATCH.to_le_bytes());
++        assert!(raw_dr41_supported(&info, HpmProbeTransport::Jtag));
++        assert!(!raw_dr41_supported(&info, HpmProbeTransport::Cjtag));
++        info[3] = 3;
++        assert!(!raw_dr41_supported(&info, HpmProbeTransport::Jtag));
++        info[3] = 4;
++        info[6] = 0;
++        assert!(!raw_dr41_supported(&info, HpmProbeTransport::Jtag));
++        assert!(!raw_dr41_supported(&info[..9], HpmProbeTransport::Jtag));
++    }
++
++    #[test]
++    fn compact_dr41_preserves_clocks_captures_and_packet_limits() {
++        let mut batch = JtagBatch::new();
++        let mut handles = Vec::new();
++        batch.enter(TapState::ShiftIr);
++        batch.exchange_no_capture(BitSequence::from_u64(5, 0x11));
++        batch.enter(TapState::RunTestIdle);
++        for i in 0..300u64 {
++            batch.enter(TapState::ShiftDr);
++            let data = BitSequence::from_u64(41, (i.wrapping_mul(0x9e37_79b9)) & ((1 << 41) - 1));
++            if i % 7 == 0 {
++                batch.exchange_no_capture(data);
++            } else {
++                handles.push(batch.exchange(data));
++            }
++            batch.enter(TapState::RunTestIdle);
++            batch.clock(if i % 13 == 0 { 512 } else { (i % 11) as u32 });
++        }
++        batch.enter(TapState::ShiftDr);
++        handles.push(batch.exchange(BitSequence::from_u64(9, 0x153)));
++        batch.enter(TapState::RunTestIdle);
++
++        let expected = lowering_batch(TapState::RunTestIdle, &batch);
++        for max_payload in [256, 8192] {
++            let (end, actions) =
++                encode_dr41_batch(TapState::RunTestIdle, &batch, max_payload, 16320).unwrap();
++            let (_, ordinary) = encode_batch(
++                TapState::RunTestIdle,
++                &batch,
++                max_payload,
++                16320,
++                HpmProbeTransport::Jtag,
++            )
++            .unwrap();
++            assert_eq!(end, TapState::RunTestIdle);
++            assert!(packet_cost(&actions) < packet_cost(&ordinary));
++            assert!(actions.iter().any(|action| matches!(action, Action::Packet(packet) if packet.request[0] == protocol::JTAG_DR41_BATCH)));
++            let mut actual = Vec::new();
++            for action in &actions {
++                let Action::Packet(packet) = action else {
++                    panic!("unexpected reset")
++                };
++                assert!(packet.request.len() <= max_payload && packet.reply_len <= max_payload);
++                if packet.request[0] == protocol::JTAG_DR41_BATCH {
++                    let count =
++                        u16::from_le_bytes(packet.request[2..4].try_into().unwrap()) as usize;
++                    assert_eq!(count, packet.records);
++                    assert!(count <= 256);
++                    for i in 0..count {
++                        let entry = &packet.request[4 + i * 8..12 + i * 8];
++                        actual.extend([
++                            (true, false, false),
++                            (false, false, false),
++                            (false, false, false),
++                        ]);
++                        for bit in 0..41 {
++                            actual.push((
++                                bit == 40,
++                                entry[bit / 8] & (1 << (bit % 8)) != 0,
++                                packet.captures[i] != 0,
++                            ));
++                        }
++                        actual.extend([(true, false, false), (false, false, false)]);
++                        let idle = u16::from_le_bytes([entry[6], entry[7]]);
++                        actual.extend(std::iter::repeat_n((false, false, false), idle as usize));
++                    }
++                } else {
++                    let mut pos = 2;
++                    for _ in 0..packet.records {
++                        let info = packet.request[pos];
++                        pos += 1;
++                        let count = match info & 0x3f {
++                            0 => 64,
++                            n => n as usize,
++                        };
++                        for bit in 0..count {
++                            actual.push((
++                                info & 0x40 != 0,
++                                packet.request[pos + bit / 8] & (1 << (bit % 8)) != 0,
++                                info & 0x80 != 0,
++                            ));
++                        }
++                        pos += count.div_ceil(8);
++                    }
++                }
++            }
++            assert_eq!(actual, expected);
++
++            let mut expected_capture = BitVec::<usize, Lsb0>::new();
++            let mut counter = 0usize;
++            let captured = execute_actions(&actions, |action| {
++                let Action::Packet(packet) = action else {
++                    unreachable!()
++                };
++                let mut response = vec![0u8; packet.reply_len];
++                let mut offset = 2;
++                for &length in &packet.captures {
++                    let bytes = if packet.request[0] == protocol::JTAG_DR41_BATCH {
++                        6
++                    } else {
++                        length.div_ceil(8)
++                    };
++                    for bit in 0..length {
++                        let value = counter % 3 == 0;
++                        counter += 1;
++                        expected_capture.push(value);
++                        if value {
++                            response[offset + bit / 8] |= 1 << (bit % 8);
++                        }
++                    }
++                    offset += bytes;
++                }
++                Ok(response)
++            })
++            .unwrap();
++            assert_eq!(captured, expected_capture);
++        }
++        assert_eq!(handles.len(), 258);
++    }
++
++    #[test]
++    fn compact_dr41_rejects_nonmatching_scans_and_excess_idle() {
++        let mut batch = JtagBatch::new();
++        batch.enter(TapState::ShiftDr);
++        let _short = batch.exchange(BitSequence::from_u64(40, 0));
++        batch.enter(TapState::RunTestIdle);
++        batch.enter(TapState::ShiftDr);
++        let _long_idle = batch.exchange(BitSequence::from_u64(41, 0));
++        batch.enter(TapState::RunTestIdle);
++        batch.clock(513);
++        let (_, actions) = encode_dr41_batch(TapState::RunTestIdle, &batch, 8192, 16320).unwrap();
++        assert!(actions.iter().all(|action| !matches!(action, Action::Packet(packet) if packet.request[0] == protocol::JTAG_DR41_BATCH)));
++    }
++
++    #[test]
++    fn long_dr41_fast_path_requires_one_fully_captured_run() {
++        let mut batch = JtagBatch::new();
++        let mut handles = Vec::new();
++        batch.enter(TapState::ShiftIr);
++        batch.exchange_no_capture(BitSequence::from_u64(5, 0x11));
++        batch.enter(TapState::RunTestIdle);
++        for _ in 0..80 {
++            batch.enter(TapState::ShiftDr);
++            handles.push(batch.exchange(BitSequence::from_u64(41, 0x123456)));
++            batch.enter(TapState::RunTestIdle);
++            batch.clock(15);
++        }
++        let (_, packed) = encode_dr41_batch(TapState::RunTestIdle, &batch, 8192, 16320).unwrap();
++        assert!(long_captured_dr41_run(&packed));
++        let (_, ordinary) = encode_batch(
++            TapState::RunTestIdle,
++            &batch,
++            8192,
++            16320,
++            HpmProbeTransport::Jtag,
++        )
++        .unwrap();
++        assert!(packet_cost(&packed) <= packet_cost(&ordinary));
++        drop(handles.pop());
++        let (_, mixed) = encode_dr41_batch(TapState::RunTestIdle, &batch, 8192, 16320).unwrap();
++        assert!(!long_captured_dr41_run(&mixed));
++    }
++
+     #[test]
+     fn cjtag_reacquires_between_captured_scans_and_preserves_results() {
+         let mut batch = JtagBatch::new();
+diff --git a/probe-rs/src/probe/hpmprobe/mod.rs b/probe-rs/src/probe/hpmprobe/mod.rs
+index 2d6356b..170981c 100644
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -166,6 +166,7 @@ pub struct HpmProbe {
+     physical_transport: HpmProbeTransport,
+     jtag_state: JtagChainState,
+     jtag_max_clocks: usize,
++    jtag_dr41_batch: bool,
+     jtag_failed: bool,
+ }
+ 
+@@ -251,6 +252,7 @@ impl HpmProbe {
+             physical_transport,
+             jtag_state: JtagChainState::default(),
+             jtag_max_clocks: 0,
++            jtag_dr41_batch: false,
+             jtag_failed: false,
+         };
+ 
+@@ -619,12 +621,21 @@ impl DebugProbe for HpmProbe {
+             HpmProbeMode::RawJtag => {
+                 // Qualify the logical DMI Idle floor separately for each wire mode.
+                 let idle_floor = match (self.physical_transport, self.clock_hz) {
+-                    (HpmProbeTransport::Jtag, 50_000_000) => 24,
++                    (HpmProbeTransport::Jtag, 50_000_000) if !self.jtag_dr41_batch => 24,
+                     (HpmProbeTransport::Cjtag, 50_000_000) => 16,
+                     _ => 0,
+                 };
++                // Compact JTAG scans remove host/firmware gaps. Keep eight
++                // additional idle clocks after the DTMCS minimum; cJTAG and
++                // legacy sequence firmware retain their existing policy.
++                let compact_jtag =
++                    self.physical_transport == HpmProbeTransport::Jtag && self.jtag_dr41_batch;
++                let idle_extra = if compact_jtag { 8 } else { 0 };
+                 Ok(Box::new(
+-                    JtagDtmBuilder::new(self).with_idle_floor(idle_floor),
++                    JtagDtmBuilder::new(self)
++                        .with_idle_floor(idle_floor)
++                        .with_idle_extra(idle_extra)
++                        .with_wide_abstract_idle(compact_jtag),
+                 ))
+             }
+         }
+diff --git a/probe-rs/src/probe/hpmprobe/protocol.rs b/probe-rs/src/probe/hpmprobe/protocol.rs
+index 40576ed..0c9cdef 100644
+--- a/probe-rs/src/probe/hpmprobe/protocol.rs
++++ b/probe-rs/src/probe/hpmprobe/protocol.rs
+@@ -37,9 +37,11 @@ pub const CAP_MEMORY_PROGBUF: u32 = 1 << 19;
+ pub const CAP_MEMORY_SBA: u32 = 1 << 30;
+ pub const JTAG_GET_INTERFACE_INFO: u8 = 0x01;
+ pub const JTAG_SEQUENCE: u8 = 0x07;
++pub const JTAG_DR41_BATCH: u8 = 0x08;
+ pub const JTAG_CAP_SEQUENCE: u32 = 1 << 2;
+ pub const JTAG_CAP_CJTAG_RAW: u32 = 1 << 3;
+ pub const JTAG_CAP_SEQUENCE_FREQUENCIES: u32 = 1 << 4;
++pub const JTAG_CAP_DR41_BATCH: u32 = 1 << 5;
+ pub const JTAG_INFO_FREQUENCIES: u8 = 0x01;
+ 
+ pub const RISCV_READ_MEMORY_PROGBUF: u8 = 0x1e;
+diff --git a/probe-rs/src/probe/jtag/mod.rs b/probe-rs/src/probe/jtag/mod.rs
+index f0691a4..5b0dcb2 100644
+--- a/probe-rs/src/probe/jtag/mod.rs
++++ b/probe-rs/src/probe/jtag/mod.rs
+@@ -433,10 +433,10 @@ pub(crate) enum Step<'a> {
+ /// An exchange with data that the batch follows with a move out of Shift takes the first step
+ /// of that move with its last bit, so the move leaves that step out. `state` is the last state that a
+ /// move reached, also when `emit` fails.
+-pub(crate) fn walk_batch(
++pub(crate) fn walk_batch<'a>(
+     state: &mut TapState,
+-    batch: &JtagBatch,
+-    mut emit: impl FnMut(Step<'_>) -> Result<(), DebugProbeError>,
++    batch: &'a JtagBatch,
++    mut emit: impl FnMut(Step<'a>) -> Result<(), DebugProbeError>,
+ ) -> Result<(), DebugProbeError> {
+     let ops: Vec<_> = batch.iter().collect();
+     let mut skip = 0;

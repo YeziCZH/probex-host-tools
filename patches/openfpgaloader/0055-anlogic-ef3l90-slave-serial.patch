@@ -1,0 +1,96 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -259,6 +259,8 @@
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("pg2l200h_fbb676_serial", "pango", "pg2l200h", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
++	SPI_BOARD("ef3l90_serial", "anlogic", "ef3l90", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("pgl22g_mbg324_sspi", "pango", "pgl22g", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("slg47910", "renesas", "slg47910", "probex",
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget, Pgl22g, Logos2Serial };
++	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget, Pgl22g, Logos2Serial, Ef3Serial };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);
+@@ -21,6 +21,7 @@
+ 	void configureIce40(const uint8_t *data, uint32_t length);
+ 	void configureGateMate(const uint8_t *data, uint32_t length);
+ 	void configureEfinix(const uint8_t *data, uint32_t length);
++	void configureEf3Serial(const uint8_t *data, uint32_t length);
+ 	void configureLogos2Serial(const uint8_t *data, uint32_t length);
+ 	void configurePgl22g(const uint8_t *data, uint32_t length);
+ 	void configureSlg47910(const uint8_t *data, uint32_t length);
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -229,6 +229,31 @@
+ 	if (command(spi, {config_io}, 3)[2] != 1)
+ 		throw std::runtime_error("ProbeX: Efinix CDONE stayed low after 104 clocks");
+ 	command(spi, {shift_bytes, end, 0, 0, 0}, 2);
++}
++
++void ProbeXSpi::configureEf3Serial(const uint8_t *data, uint32_t length)
++{
++	using namespace std::chrono_literals;
++
++	// DS600 Table 2-9-2: PROGRAMN low >= 1 us and INITN low <= 35 ms.
++	// The fixture exposes INITN && DONE on the single status input.
++	command(spi, {config_io, 0}, 3);
++	std::this_thread::sleep_for(100us);
++	if (command(spi, {config_io}, 3)[2] != 0)
++		throw std::runtime_error("ProbeX: EF3 configuration status stayed high in reset");
++	command(spi, {config_io, 1}, 3);
++	std::this_thread::sleep_for(36ms);
++	if (command(spi, {config_io}, 3)[2] != 0)
++		throw std::runtime_error("ProbeX: EF3 configuration status rose before the transfer");
++	transfer(nullptr, data, nullptr, length);
++
++	const auto deadline = std::chrono::steady_clock::now() + 100ms;
++	do {
++		if (command(spi, {config_io}, 3)[2] == 1)
++			return;
++		std::this_thread::sleep_for(1ms);
++	} while (std::chrono::steady_clock::now() < deadline);
++	throw std::runtime_error("ProbeX: EF3 INITN/DONE did not report success");
+ }
+ 
+ void ProbeXSpi::configureLogos2Serial(const uint8_t *data, uint32_t length)
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -933,6 +933,25 @@
+ 				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::LatticeTarget);
+ 				spi.configureLatticeTarget(idcode, bit.getData(), bit.getLength() / 8U);
+ 				printSuccess("Lattice Target SPI configuration complete (DONE high)");
++				return EXIT_SUCCESS;
++			} catch (const std::exception &error) {
++				printError(error.what());
++				return EXIT_FAILURE;
++			}
++		}
++		if (args.board == "ef3l90_serial") {
++			try {
++				if (args.prg_type != Device::WR_SRAM || extension != "bin" ||
++				    args.detect || args.detect_flash || args.pin_config || args.offset ||
++				    args.enable_quad || args.disable_quad || args.unprotect_flash ||
++				    args.protect_flash || args.bulk_erase_flash || args.freq > 25000000U)
++					throw std::runtime_error("ProbeX: EF3 Slave Serial requires SRAM .bin configuration at up to 25 MHz");
++				RawParser bit(args.bit_file, false);
++				if (bit.parse() != EXIT_SUCCESS || bit.getLength() <= 0)
++					throw std::runtime_error("ProbeX: invalid or empty EF3 Slave Serial image");
++				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::Ef3Serial);
++				spi.configureEf3Serial(bit.getData(), bit.getLength() / 8U);
++				printSuccess("EF3 Slave Serial configuration complete (INITN and DONE high)");
+ 				return EXIT_SUCCESS;
+ 			} catch (const std::exception &error) {
+ 				printError(error.what());

@@ -1,0 +1,219 @@
+--- a/probe-rs/src/memory/mod.rs
++++ b/probe-rs/src/memory/mod.rs
+@@ -31,6 +31,11 @@
+ where
+     ERR: std::error::Error + From<InvalidDataLengthError> + From<MemoryNotAlignedError>,
+ {
++    /// Upload loader code or data to a caller-validated RAM region.
++    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), ERR> {
++        self.write(address, data)
++    }
++
+     /// Does this interface support native 64-bit wide accesses
+     ///
+     /// If false all 64-bit operations may be split into 32 or 8 bit operations.
+@@ -407,6 +412,12 @@
+     T: CoreMemoryInterface,
+     Error: From<<T as CoreMemoryInterface>::ErrorType>,
+ {
++    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), Error> {
++        self.memory_mut()
++            .write_flash_algorithm_ram(address, data)
++            .map_err(Error::from)
++    }
++
+     fn supports_native_64bit_access(&mut self) -> bool {
+         self.memory_mut().supports_native_64bit_access()
+     }
+--- a/probe-rs/src/architecture/arm/traits.rs
++++ b/probe-rs/src/architecture/arm/traits.rs
+@@ -191,6 +191,17 @@
+ /// are responsible for bank switching and AP selection, so one method call can result
+ /// in multiple transactions on the wire, if necessary.
+ pub trait DapAccess {
++    /// Try an aligned native write in a known RAM range. False permits fallback
++    /// only if no data was written.
++    fn try_write_ram_bulk(
++        &mut self,
++        _ap: &FullyQualifiedApAddress,
++        _address: u32,
++        _data: &[u8],
++    ) -> Result<bool, ArmError> {
++        Ok(false)
++    }
++
+     /// Read a Debug Port register.
+     ///
+     /// Highest 4 bits of `addr` are interpreted as the bank number, implementations
+--- a/probe-rs/src/architecture/arm/communication_interface.rs
++++ b/probe-rs/src/architecture/arm/communication_interface.rs
+@@ -252,6 +252,16 @@
+     /// Write one AP register once for each of `values`.
+     fn write_ap_repeated(&mut self, address: u8, values: &[u32]) -> Result<(), ArmError>;
+ 
++    /// Try an aligned native MEM-AP write in known RAM.
++    fn try_write_ram_bulk(
++        &mut self,
++        _ap: u8,
++        _address: u32,
++        _data: &[u8],
++    ) -> Result<bool, ArmError> {
++        Ok(false)
++    }
++
+     /// The batch for a mix of AP accesses, if the transport has one.
+     fn ap_batch(&mut self) -> Option<&mut dyn ApBatch> {
+         None
+@@ -1327,6 +1337,31 @@
+ }
+ 
+ impl DapAccess for ArmCommunicationInterface {
++    fn try_write_ram_bulk(
++        &mut self,
++        ap: &FullyQualifiedApAddress,
++        address: u32,
++        data: &[u8],
++    ) -> Result<bool, ArmError> {
++        let ApAddress::V1(port) = ap.ap() else {
++            return Ok(false);
++        };
++        let dp = ap.dp();
++        if dp != DpAddress::Default || DapAccess::active_wire_protocol(self) != Some(WireProtocol::Swd) {
++            return Ok(false);
++        }
++        self.select_dp(dp)?;
++        let result = self.transport().try_write_ram_bulk(*port, address, data);
++        if !matches!(result, Ok(false)) {
++            // The probe selects the AP and changes CSW/TAR directly.
++            self.forget_memory_aps();
++            if let Some(state) = self.dps.get_mut(&dp) {
++                state.select_valid = false;
++            }
++        }
++        result
++    }
++
+     fn read_raw_dp_register(
+         &mut self,
+         dp: DpAddress,
+--- a/probe-rs/src/architecture/arm/memory/adi_memory_interface.rs
++++ b/probe-rs/src/architecture/arm/memory/adi_memory_interface.rs
+@@ -650,6 +650,34 @@
+ where
+     AP: DapAccess,
+ {
++    fn write_flash_algorithm_ram(&mut self, address: u64, data: &[u8]) -> Result<(), ArmError> {
++        if address.is_multiple_of(4)
++            && data.len() >= 256
++            && data.len().is_multiple_of(4)
++            && !self.memory_ap.has_large_address_extension()
++            && address
++                .checked_add(data.len() as u64)
++                .is_some_and(|end| end <= 1u64 << 32)
++        {
++            match self.interface.try_write_ram_bulk(
++                self.memory_ap.ap_address(),
++                address as u32,
++                data,
++            ) {
++                Ok(false) => {}
++                result => {
++                    self.trusted = false;
++                    result?;
++                    self.memory_ap.status(self.interface)?;
++                    self.epoch = self.interface.memory_ap_epoch();
++                    self.trusted = true;
++                    return Ok(());
++                }
++            }
++        }
++        self.write(address, data)
++    }
++
+     /// Read a block of 64 bit words at `address`.
+     ///
+     /// The number of words read is `data.len()`.
+--- a/probe-rs/src/probe/hpmprobe/arm.rs
++++ b/probe-rs/src/probe/hpmprobe/arm.rs
+@@ -1,6 +1,6 @@
+ //! ADIv5 register access over the ProbeX Control tunnel.
+ 
+-use super::{HpmProbe, HpmProbeError, TUNNEL_CONTROL};
++use super::{HpmProbe, HpmProbeError, STATUS_UNSUPPORTED_OPCODE, TUNNEL_CONTROL};
+ use crate::{
+     architecture::arm::{
+         ArmError, DapError, DebugPortWire, RegisterAddress, communication_interface::DapTransport,
+@@ -118,6 +118,51 @@
+         Ok(())
+     }
+ 
++    fn try_write_ram_bulk(&mut self, ap: u8, address: u32, data: &[u8]) -> Result<bool, ArmError> {
++        if self.protocol() != Some(WireProtocol::Swd) || self.0.clock_hz > 30_000_000 {
++            return Ok(false);
++        }
++        // Probe the optional ARM memory capability without writing any target data.
++        let capability = self.0.transport.exchange(TUNNEL_CONTROL, &[0x2b, 0]);
++        match capability {
++            Ok(reply) if reply.len() == 7 && reply[2] == 1 => {}
++            Err(HpmProbeError::Firmware {
++                status: STATUS_UNSUPPORTED_OPCODE,
++                ..
++            }) => return Ok(false),
++            Ok(_) => return Ok(false),
++            Err(error) => return Err(ArmError::Probe(error.into())),
++        }
++        let chunk = (self.0.transport.max_payload().saturating_sub(12) & !3).min(8172);
++        if chunk < 4 {
++            return Ok(false);
++        }
++        let mut request = Vec::with_capacity(12 + chunk);
++        let mut address = address;
++        for part in data.chunks(chunk) {
++            request.clear();
++            request.push(0x2a);
++            request.extend_from_slice(&self.0.clock_hz.to_le_bytes());
++            request.push(ap);
++            request.extend_from_slice(&address.to_le_bytes());
++            request.extend_from_slice(&((part.len() / 4) as u16).to_le_bytes());
++            request.extend_from_slice(part);
++            // A failure may have written some words. Return the error without replay.
++            let reply = self
++                .0
++                .transport
++                .exchange(TUNNEL_CONTROL, &request)
++                .map_err(|error| ArmError::Probe(error.into()))?;
++            if reply.as_slice() != [0x2a, 0] {
++                return Err(ArmError::Probe(
++                    HpmProbeError::Protocol("invalid Arm RAM write reply".into()).into(),
++                ));
++            }
++            address = address.wrapping_add(part.len() as u32);
++        }
++        Ok(true)
++    }
++
+     fn read_ap_repeated(&mut self, address: u8, values: &mut [u32]) -> Result<(), ArmError> {
+         for value in values {
+             *value = self.read(RegisterAddress::ApRegister(address))?;
+--- a/probe-rs/src/flashing/flasher.rs
++++ b/probe-rs/src/flashing/flasher.rs
+@@ -233,7 +233,7 @@
+         // Load flash algorithm code into target RAM.
+         tracing::debug!("Downloading algorithm code to {:#010x}", algo.load_address);
+ 
+-        core.write(algo.load_address, algo.instructions.as_bytes())
++        core.write_flash_algorithm_ram(algo.load_address, algo.instructions.as_bytes())
+             .map_err(FlashError::Core)?;
+ 
+         let mut data = vec![0; algo.instructions.len()];
+@@ -1339,7 +1339,9 @@
+             Cow::Owned(bytes)
+         };
+ 
+-        self.core.write(address, &bytes).map_err(FlashError::Core)?;
++        self.core
++            .write_flash_algorithm_ram(address, &bytes)
++            .map_err(FlashError::Core)?;
+ 
+         if let Some(t1) = t1 {
+             tracing::info!(

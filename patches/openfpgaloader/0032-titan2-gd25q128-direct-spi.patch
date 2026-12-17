@@ -1,0 +1,112 @@
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -86,6 +86,7 @@
+ #define FLASH_ULBPR 0x98
+ 
+ constexpr uint32_t at25ff041a_jedec = 0x1f4408;
++constexpr uint32_t gd25q128_jedec = 0xc84018;
+ constexpr uint32_t mx25um51245g_jedec = 0xc2803a;
+ constexpr unsigned epcql1024_die_bytes = 32U << 20;
+ static flash_t epcql1024_flash = {
+@@ -154,6 +155,8 @@
+ 	if (!skip_bp_check && (_jedec_id >> 8) == at25ff041a_jedec &&
+ 	    !at25ff041a_unprotected(read_status_reg()))
+ 		return -1;
++	if ((_jedec_id >> 8) == gd25q128_jedec && !gd25q128_unprotected())
++		return -1;
+ 	if (!supports_block_protection())
+ 		return -1;
+ 	if (!skip_bp_check) {
+@@ -413,6 +416,22 @@
+ 	return true;
+ }
+ 
++bool SPIFlash::gd25q128_unprotected()
++{
++	uint8_t sr1 = 0, sr2 = 0;
++	if (_spi->spi_put(FLASH_RDSR, nullptr, &sr1, 1) != 0 ||
++	    _spi->spi_put(FLASH_RDCR, nullptr, &sr2, 1) != 0) {
++		printError("GD25Q128: could not read protection registers");
++		return false;
++	}
++	// SR2.CMP reverses the protection range, including the all-unprotected code.
++	if ((sr1 & 0x7c) || (sr2 & 0x40)) {
++		printError("GD25Q128: erase/program requires an unprotected array");
++		return false;
++	}
++	return true;
++}
++
+ bool SPIFlash::supports_block_protection()
+ {
+ 	if (_epcql1024 && get_bp() != 0) {
+@@ -475,6 +494,8 @@
+ 		// if device has block protect
+ 		if ((_jedec_id >> 8) == at25ff041a_jedec)
+ 			return at25ff041a_unprotected(_status);
++		if ((_jedec_id >> 8) == gd25q128_jedec)
++			return gd25q128_unprotected();
+ 		if (!supports_block_protection())
+ 			return false;
+ 		if (_flash_model->bp_len != 0) {
+@@ -913,6 +934,10 @@
+ 
+ int SPIFlash::disable_protection()
+ {
++	if ((_jedec_id >> 8) == gd25q128_jedec) {
++		printError("GD25Q128: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	if ((_jedec_id >> 8) == at25ff041a_jedec) {
+ 		printError("AT25FF041A: automatic protection changes are unsupported");
+ 		return -1;
+@@ -946,6 +971,10 @@
+  */
+ int SPIFlash::enable_protection(uint8_t protect_code)
+ {
++	if ((_jedec_id >> 8) == gd25q128_jedec) {
++		printError("GD25Q128: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	if ((_jedec_id >> 8) == at25ff041a_jedec) {
+ 		printError("AT25FF041A: automatic protection changes are unsupported");
+ 		return -1;
+diff --git a/src/spiFlash.hpp b/src/spiFlash.hpp
+--- a/src/spiFlash.hpp
++++ b/src/spiFlash.hpp
+@@ -163,6 +163,7 @@
+ 		int address_command(uint8_t &cmd, uint8_t cmd_4byte, uint8_t addr_bytes[4], uint32_t addr, bool four_bytes);
+ 		bool epcql_status_ok();
+ 		bool at25ff041a_unprotected(uint8_t sr1);
++		bool gd25q128_unprotected();
+ 		bool supports_block_protection();
+ 
+ 	public:
+diff --git a/src/spiFlashdb.hpp b/src/spiFlashdb.hpp
+--- a/src/spiFlashdb.hpp
++++ b/src/spiFlashdb.hpp
+@@ -717,6 +717,23 @@
+ 		.quad_mask = (1 << 6),
+ 		.global_lock = false,
+ 	}},
++	{0xc84018, {
++		/* https://www.gigadevice.com/product/flash/spi-nor-flash/gd25q128e */
++		.manufacturer = "GigaDevice",
++		.model = "GD25Q128",
++		.nr_sector = 256,
++		.sector_erase = true,
++		.subsector_erase = true,
++		.has_extended = false,
++		.tb_otp = false,
++		.tb_offset = (1 << 5),
++		.tb_register = STATR,
++		.bp_len = 4,
++		.bp_offset = {(1 << 2), (1 << 3), (1 << 4), (1 << 6)},
++		.quad_register = CONFR,
++		.quad_mask = (1 << 1),
++		.global_lock = false,
++	}},
+ 	{0xc86019, {
+ 		/* https://www.gigadevice.com/product/flash/spi-nor-flash/gd25lq256h */
+ 		.manufacturer = "GigaDevice",

@@ -1,0 +1,235 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -278,9 +278,12 @@
+ 	SPI_BOARD("trion_t20_bga256",  "efinix", "trion", "efinix_spi_ft2232",
+ 			DBUS4, DBUS5, 0, DBUS3, DBUS0, DBUS1, DBUS2, DBUS6, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("trion_t20_bga256_jtag",  "t20f256", "efinix_jtag_ft2232", SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	SPI_BOARD("trion_t120_bga324", "efinix", "trion", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
++	JTAG_BOARD("trion_t120_bga324_jtag", "t120f324", "probex", SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("trion_t120_bga576", "efinix", "trion", "efinix_spi_ft2232",
+ 			DBUS4, DBUS5, DBUS7, DBUS3, DBUS0, DBUS1, DBUS2, DBUS6, 0, CABLE_DEFAULT),
+-	JTAG_BOARD("trion_t120_bga576_jtag", "",        "ft2232_b",           SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	JTAG_BOARD("trion_t120_bga576_jtag", "t120f576",        "ft2232_b",           SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BITBANG_BOARD("ulx2s",   "",               "ft232RL",            SPI_FLASH, 0, 0,
+ 			FT232RL_RI, FT232RL_DSR, FT232RL_CTS, FT232RL_DCD, CABLE_DEFAULT),
+ 	JTAG_BITBANG_BOARD("ulx3s",   "",                     "ft231X",       SPI_FLASH, 0, 0,
+diff --git a/src/efinix.cpp b/src/efinix.cpp
+--- a/src/efinix.cpp
++++ b/src/efinix.cpp
+@@ -65,6 +65,12 @@
+ 	const uint32_t idcode = _jtag->get_target_device_id();
+ 	if (board_name == "titanium_ti180_j484_jtag" && (idcode & 0x0fffffff) != 0x00690a79)
+ 		throw std::runtime_error("Ti180J484 profile requires a Ti180 TAP");
++	if (isTrionT120()) {
++		if ((idcode & 0x0fffffff) != 0x00220a79)
++			throw std::runtime_error("Trion T120 profile requires a T55/T85/T120 TAP");
++		if (prg_type == Device::WR_SRAM && _file_extension != "bit")
++			throw std::runtime_error("Trion T120 JTAG SRAM requires an Efinity .bit");
++	}
+ 	const std::string family = fpga_list[idcode].family;
+ 	if (family == "Topaz") {
+ 		if (_jtag->getClkFreq() > 10000000)
+@@ -217,15 +223,18 @@
+ 	if (_verbose)
+ 		bit->displayHeader();
+ 
+-	if (_fpga_family == TOPAZ_FAMILY && _mode == MEM_MODE) {
++	if ((_fpga_family == TOPAZ_FAMILY || isTrionT120()) && _mode == MEM_MODE) {
+ 		const auto hdr = bit->getHeader();
++		const std::string expected = isTrionT120() ? _device_package : "tz170j484";
+ 		const auto device = hdr.find("device");
+ 		if (device != hdr.end()) {
+ 			auto target = device->second;
+ 			std::transform(target.begin(), target.end(), target.begin(),
+ 				[](unsigned char c) { return std::tolower(c); });
+-			if (target != "tz170j484")
+-				throw std::runtime_error("Topaz Tz170 bitstream device mismatch");
++			if (target != expected)
++				throw std::runtime_error("Efinix bitstream device mismatch for " + expected);
++		} else if (isTrionT120()) {
++			throw std::runtime_error("Trion T120 bitstream is missing the device header");
+ 		}
+ 	}
+ 
+@@ -383,7 +392,13 @@
+ #define ENTERUSER      0x07
+ #define USER1          0x08
+ 
+-bool Efinix::programTopazJTAG(const uint8_t *data, int length)
++bool Efinix::isTrionT120() const
++{
++	return _device_package == "t120f324" || _device_package == "t120f576";
++}
++
++bool Efinix::programCheckedJTAG(const uint8_t *data, int length, uint32_t idcode,
++		const char *device)
+ {
+ 	if (length <= 0)
+ 		return false;
+@@ -391,11 +406,13 @@
+ 		uint8_t id[4] = {};
+ 		_jtag->shiftIR(IDCODE, _irlen);
+ 		_jtag->shiftDR(nullptr, id, 32);
+-		return id[0] == 0x79 && id[1] == 0x9a && id[2] == 0x69 && !(id[3] & 0x0f);
++		const uint32_t found = id[0] | (uint32_t(id[1]) << 8) |
++			(uint32_t(id[2]) << 16) | (uint32_t(id[3] & 0x0f) << 24);
++		return found == idcode;
+ 	};
+ 	_jtag->go_test_logic_reset();
+ 	if (!check_id()) {
+-		printError("Topaz Tz170 JTAG IDCODE check failed");
++		printError(std::string(device) + " JTAG IDCODE check failed");
+ 		return false;
+ 	}
+ 	// AN038: Clock the image and its zero flush in one Shift-DR scan.
+@@ -422,7 +439,7 @@
+ 		if (!shift(data + offset, count, Jtag::SHIFT_DR)) {
+ 			_jtag->go_test_logic_reset();
+ 			_jtag->flush();
+-			printError("Topaz Tz170 configuration TDO echo mismatch");
++			printError(std::string(device) + " configuration TDO echo mismatch");
+ 			return false;
+ 		}
+ 		offset += count;
+@@ -430,25 +447,32 @@
+ 	if (!shift(zeros.data(), zeros.size(), Jtag::EXIT1_DR)) {
+ 		_jtag->go_test_logic_reset();
+ 		_jtag->flush();
+-		printError("Topaz Tz170 configuration TDO echo mismatch in zero flush");
++		printError(std::string(device) + " configuration TDO echo mismatch in zero flush");
+ 		return false;
+ 	}
+ 	_jtag->shiftIR(ENTERUSER, _irlen, Jtag::RUN_TEST_IDLE);
+ 	_jtag->toggleClk(100);
+ 	_jtag->flush();
+-	usleep(25); // Tz170 tUSER minimum.
++	usleep(25); // tUSER minimum.
+ 	if (!check_id()) {
+-		printError("Topaz Tz170 JTAG IDCODE check failed after ENTERUSER");
++		printError(std::string(device) + " JTAG IDCODE check failed after ENTERUSER");
+ 		return false;
+ 	}
+-	printSuccess("Topaz Tz170 JTAG transport verified");
++	printSuccess(std::string(device) + " JTAG transport verified");
+ 	return true;
+ }
+ 
+ bool Efinix::programJTAG(const uint8_t *data, const int length)
+ {
+ 	if (_fpga_family == TOPAZ_FAMILY)
+-		return programTopazJTAG(data, length);
++		return programCheckedJTAG(data, length, 0x00699a79, "Topaz Tz170");
++	if (isTrionT120() && !_spi) {
++		if (_jtag->get_chain_len() != 1) {
++			printError("Trion T120 checked JTAG requires a single TAP");
++			return false;
++		}
++		return programCheckedJTAG(data, length, 0x00220a79, "Trion T120");
++	}
+ 	int xfer_len = _jtag->preferred_xfer_bits(512 * 8) / 8;
+ 	Jtag::tapState_t tx_end;
+ 
+@@ -558,6 +582,13 @@
+ 		EfinixHexParser bridge(bitname, true);
+ 		if (bridge.parse() != EXIT_SUCCESS || bridge.getLength() == 0)
+ 			return false;
++		if (isTrionT120()) {
++			auto device = bridge.getHeaderVal("device");
++			std::transform(device.begin(), device.end(), device.begin(),
++				[](unsigned char c) { return std::tolower(c); });
++			if (device != _device_package)
++				throw std::runtime_error("Trion T120 Flash bridge device mismatch");
++		}
+ 		const uint8_t *data = bridge.getData();
+ 		const int length = bridge.getLength() / 8;
+ 		if (!programJTAG(data, length))
+diff --git a/src/efinix.hpp b/src/efinix.hpp
+--- a/src/efinix.hpp
++++ b/src/efinix.hpp
+@@ -65,7 +65,9 @@
+ 				const int length, const bool unprotect_flash);
+ #endif
+ 		bool programJTAG(const uint8_t *data, const int length);
+-		bool programTopazJTAG(const uint8_t *data, int length);
++		bool programCheckedJTAG(const uint8_t *data, int length, uint32_t idcode,
++			const char *device);
++		bool isTrionT120() const;
+ 		bool post_flash_access() override;
+ 		bool prepare_flash_access() override;
+ 		FtdiSpi *_spi;
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -260,6 +260,11 @@
+ 			printError("Topaz Tz170 JTAG supports up to 10 MHz at 3.3 V");
+ 			return EXIT_FAILURE;
+ 		}
++		if ((args.board == "trion_t120_bga324_jtag" || args.board == "trion_t120_bga576_jtag") &&
++		    args.freq > 25000000U) {
++			printError("Trion T120 JTAG supports up to 25 MHz");
++			return EXIT_FAILURE;
++		}
+ 		args.spi_flash_type = board->spi_bpi == SPI_FLASH;
+ 	}
+ 
+@@ -903,6 +908,10 @@
+ 			efinix_part = "t8f81";
+ 		else if (args.board == "titanium_ti60_f225")
+ 			efinix_part = "ti60f225";
++		else if (args.board == "trion_t120_bga324")
++			efinix_part = "t120f324";
++		else if (args.board == "trion_t120_bga576")
++			efinix_part = "t120f576";
+ #endif
+ 		const bool efinix_passive = efinix_part && args.prg_type == Device::WR_SRAM;
+ 		if (args.pin_config || (!efinix_part && board && (board->manufacturer != "none" || board->reset_pin)) ||
+@@ -938,8 +947,11 @@
+ 					throw std::runtime_error(image_required);
+ 			}
+ 			if (efinix_passive) {
+-				const auto use = args.board == "xyloni_spi" ?
+-					ProbeXSpi::Use::EfinixT8 : ProbeXSpi::Use::EfinixTi60;
++				auto use = ProbeXSpi::Use::EfinixT120;
++				if (args.board == "xyloni_spi")
++					use = ProbeXSpi::Use::EfinixT8;
++				else if (args.board == "titanium_ti60_f225")
++					use = ProbeXSpi::Use::EfinixTi60;
+ 				{
+ 					ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, use);
+ 					spi.configureEfinix(image->getData(), image->getLength() / 8);
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -46,7 +46,8 @@
+ 	const unsigned min_hz = probexLoad32(&caps[6]);
+ 	const unsigned max_hz = probexLoad32(&caps[10]);
+ 	const bool ice40 = use == Use::Ice40;
+-	const uint8_t mode = ice40 || use == Use::EfinixT8 || use == Use::EfinixTi60 ? 3 : 0;
++	const uint8_t mode = ice40 || use == Use::EfinixT8 || use == Use::EfinixT120 ||
++		use == Use::EfinixTi60 ? 3 : 0;
+ 	if (use != Use::Nor && !(caps[4] & 0x08))
+ 		throw std::runtime_error("ProbeX: SPI configuration GPIO is unavailable");
+ 	if (request_limit <= transfer_header || caps[2] == 0 || !(caps[3] & (1U << mode)) ||
+@@ -62,6 +63,8 @@
+ 		throw std::runtime_error("ProbeX: iCE40 configuration requires 1 to 25 MHz");
+ 	if (use == Use::EfinixT8 && hz > 25000000U)
+ 		throw std::runtime_error("ProbeX: Trion T8 SPI Passive x1 supports up to 25 MHz");
++	if (use == Use::EfinixT120 && hz > 12500000U)
++		throw std::runtime_error("ProbeX: Trion T120 SPI Passive x1 supports up to 12.5 MHz");
+ 	if (use == Use::Slg47910 && hz > 16000000U)
+ 		throw std::runtime_error("ProbeX: SLG47910 SPI Target configuration supports up to 16 MHz");
+ 	if (hz < min_hz)
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixTi60, Slg47910, LatticeTarget };
++	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixT120, EfinixTi60, Slg47910, LatticeTarget };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);

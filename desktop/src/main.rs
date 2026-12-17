@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+pub(crate) use probex_desktop_ui::{daemon_control, shared, task_manager, ui_kit};
+
+mod app;
+#[cfg(feature = "embedded-mcp-http")]
+mod embedded_mcp;
+mod fault_decode;
+mod mcp;
+mod mission_control;
+mod mission_view_model;
+mod rtt;
+mod rtt_ui;
+mod uart;
+mod uart_ui;
+
+use std::path::Path;
+
+fn main() -> std::process::ExitCode {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if !args.is_empty()
+        && std::env::var_os("PROBEX_DEV_TOOL_BRIDGE").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!("probex-desktop developer commands moved to `probex-cli dev ...`");
+        return std::process::ExitCode::FAILURE;
+    }
+    let result = match args.as_slice() {
+        [flag] if flag == "--list-debuggers" => list_debuggers(),
+        [flag, id] if flag == "--identify-psoc6" => id.to_str().ok_or("Invalid debugger selector".to_owned())
+            .and_then(|id| {
+                let daemon = daemon_control::DaemonSession::open();
+                let wire = daemon.client.open_cortex_wire(id).map_err(app::format_error)?;
+                probex_cortex::programmer::identify_psoc6(wire)
+            }).map(|info| println!("{info}")),
+        [flag, program] if flag == "--check-mcp" => program.to_str().ok_or("Invalid MCP executable".to_owned())
+            .and_then(|program| mcp::check(program, "any")).map(|count| println!("stdio handshake: {count} tools")),
+        [flag, path, rest @ ..] if flag == "--inspect-cortex" && rest.len() <= 2 => {
+            inspect(Path::new(path), rest.first().and_then(|s| s.to_str()), rest.get(1).and_then(|s| s.to_str()))
+        }
+        [flag, path, device, rest @ ..] if flag == "--convert-dfp-script" && rest.len() <= 1 => {
+            device.to_str().ok_or("Invalid DFP device name".to_owned())
+                .and_then(|device| probex_cortex::catalog::export_dfp(Path::new(path), device, rest.first().and_then(|s| s.to_str())))
+                .map(|script| print!("{script}"))
+        }
+        [flag, staging, output] if flag == "--compile-programmer-catalog" => {
+            probex_cortex::catalog::compile_bundle(Path::new(staging), Path::new(output))
+        }
+        [flag, output, inputs @ ..] if flag == "--audit-dfp-scripts" && !inputs.is_empty() => {
+            let inputs = inputs.iter().map(Path::new).collect::<Vec<_>>();
+            probex_cortex::catalog::audit_scripts(Path::new(output), &inputs)
+        }
+        [] => {
+            let prefs = app::read_preferences();
+            let native = prefs.use_native_decorations;
+            eframe::run_native(
+                "ProbeX",
+                eframe::NativeOptions {
+                    // DWM already composites Windows frames. Keep input and
+                    // completion events off the blocking swap interval.
+                    vsync: !cfg!(target_os = "windows"),
+                    viewport: eframe::egui::ViewportBuilder::default()
+                        .with_inner_size([1220., 790.])
+                        .with_min_inner_size([360., 270.])
+                        .with_decorations(native)
+                        .with_transparent(!native),
+                    ..Default::default()
+                },
+                Box::new(move |cc| Ok(Box::new(app::Desktop::launch(&cc.egui_ctx, prefs)))),
+            ).map_err(|e| e.to_string())
+        }
+        _ => Err("Usage: probex-desktop [--list-debuggers | --identify-psoc6 <debugger> | --check-mcp <executable> | --inspect-cortex <bundled|pack|pdsc|xml|flm> [device [bank index]] | --convert-dfp-script <pack|pdsc> <device> [processor] | --compile-programmer-catalog <staging directory> <output zip> | --audit-dfp-scripts <report.json> <DFP metadata directory>...]".into()),
+    };
+    if let Err(error) = result {
+        eprintln!("{error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn list_debuggers() -> Result<(), String> {
+    for device in probex_core::list_probes().map_err(|e| e.to_string())? {
+        println!(
+            "{} · {} · {:04x}:{:04x}",
+            device.id, device.label, device.vendor_id, device.product_id
+        );
+    }
+    Ok(())
+}
+
+fn inspect(path: &Path, device: Option<&str>, bank: Option<&str>) -> Result<(), String> {
+    let catalog = if path == Path::new("bundled") {
+        probex_cortex::catalog::Catalog::bundled()
+    } else {
+        probex_cortex::catalog::Catalog::open(path)?
+    };
+    if let Some(device) = device {
+        let device = catalog
+            .devices
+            .iter()
+            .filter(|d| d.name == device)
+            .max_by_key(|d| !d.banks.is_empty())
+            .ok_or_else(|| format!("Unknown Cortex-M device: {device}"))?;
+        let index = bank.map(probex_cortex::number).transpose()?.unwrap_or(0) as usize;
+        if let Some(profile) = probex_core::RiscvCodeFlash::for_part(&device.name) {
+            if index != 0 {
+                return Err("Unknown Flash bank index".into());
+            }
+            let loader = profile.loader().map_err(|e| e.to_string())?;
+            let loan = loader.borrowed_range();
+            let (size, sector, _) = profile.geometry();
+            println!("{} · {} · ProbeX Code Flash", device.name, device.core);
+            println!(
+                "Flash {:#010x} ({size} bytes), sector {sector}, RAM {:#010x} + {:#x}",
+                probex_core::RiscvCodeFlash::BASE,
+                loan.base,
+                loan.len
+            );
+            println!("Debug interfaces {:?}", profile.transports());
+            return Ok(());
+        }
+        let bank = device.banks.get(index).ok_or("Unknown Flash bank index")?;
+        let loader = catalog.loader(bank)?;
+        let script = device.default_script()?;
+        let settings = probex_cortex::programmer::Settings {
+            debugger: String::new(),
+            core: device.core.clone(),
+            clock_hz: 1_000_000,
+            link: probex_cortex::programmer::ArmLink::Swd,
+            cpu_hz: device.clock_hz.unwrap_or(0),
+            ap: device.ap,
+            ram: bank.ram,
+            stack_bytes: probex_cortex::programmer::default_stack(&loader, bank.ram),
+            script,
+            dfp_inputs: Default::default(),
+        };
+        let image = probex_cortex::image::Segment {
+            region: probex_cortex::Range::new(bank.start, 16)?,
+            bytes: vec![0; 16],
+        };
+        probex_cortex::programmer::prepare(&loader, bank, &[image], &settings)?;
+        println!("{} · {} · {}", device.name, device.core, loader.name);
+        println!(
+            "Flash {:#010x} ({} bytes), page {}, RAM {:?}",
+            bank.start,
+            bank.size.unwrap_or(loader.flash.size),
+            loader.page,
+            bank.ram
+        );
+        println!(
+            "Sectors {:?}, MEM-AP {}, script {}",
+            loader.regions,
+            device.ap,
+            settings.script.is_some()
+        );
+    } else {
+        for device in &catalog.devices {
+            let native_code_flash = probex_core::RiscvCodeFlash::for_part(&device.name).is_some();
+            println!(
+                "{} · {} · {} · {} Flash banks",
+                device.vendor,
+                device.name,
+                device.core,
+                device.banks.len().max(usize::from(native_code_flash))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit PROBEX_PLUS_HANDLE and CH32X315, switches debug pins"]
+fn desktop_plus_wch_hil() {
+    app::e2e_tests::plus_wch_hil(probex_runtime::RuntimeClient::open());
+}

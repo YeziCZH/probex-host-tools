@@ -1,0 +1,321 @@
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+index 6cc25dc..e647068 100644
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -476,8 +476,8 @@ pub struct RiscvCommunicationInterfaceState {
+     /// A wide count is needed when faster clocks exceed 255 cycles.
+     progbuf_read_idle: u16,
+     progbuf_write_idle: u16,
+-    progbuf_multi_read_idle: u8,
+-    progbuf_multi_write_idle: u8,
++    progbuf_multi_read_idle: u16,
++    progbuf_multi_write_idle: u16,
+ 
+     /// Pointer to the configuration string
+     confstrptr: Option<u128>,
+@@ -2445,7 +2445,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                     ));
+                 }
+             }
+-            let results = self.dtm.schedule_read_sequence(&requests)?;
++            let results = self.dtm.schedule_read_sequence_wide(&requests)?;
+             match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
+                 Ok(()) => {
+                     for (index, handle) in results.into_iter().enumerate() {
+@@ -2461,7 +2461,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                     self.write_dm_register(Abstractauto(0))?;
+                     self.clear_abstract_command_error()?;
+                     let old = self.state.progbuf_multi_read_idle;
+-                    self.state.progbuf_multi_read_idle = old.saturating_mul(2).saturating_add(1);
++                    self.state.progbuf_multi_read_idle = self.next_progbuf_idle(old);
+                     if old == self.state.progbuf_multi_read_idle {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+@@ -3122,7 +3122,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                     ));
+                 }
+             }
+-            self.dtm.schedule_write_sequence(&requests)?;
++            self.dtm.schedule_write_sequence_wide(&requests)?;
+             match self.wait_for_abstract_idle(PROGBUF_TIMEOUT) {
+                 Ok(()) => first += count,
+                 Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy)) => {
+@@ -3140,7 +3140,7 @@ impl<'state> RiscvCommunicationInterface<'state> {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+                     let old = self.state.progbuf_multi_write_idle;
+-                    self.state.progbuf_multi_write_idle = old.saturating_mul(2).saturating_add(1);
++                    self.state.progbuf_multi_write_idle = self.next_progbuf_idle(old);
+                     if next == first && old == self.state.progbuf_multi_write_idle {
+                         return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+                     }
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+index 331d8d5..3d52605 100644
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -471,6 +471,17 @@ impl DtmAccess for JtagDtm<'_> {
+     fn schedule_read_sequence(
+         &mut self,
+         requests: &[(u64, u8)],
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        let requests: Vec<_> = requests
++            .iter()
++            .map(|&(a, idle)| (a, u16::from(idle)))
++            .collect();
++        self.schedule_read_sequence_wide(&requests)
++    }
++
++    fn schedule_read_sequence_wide(
++        &mut self,
++        requests: &[(u64, u16)],
+     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+         let Some((&(first_address, first_idle), rest)) = requests.split_first() else {
+             return Ok(Vec::new());
+@@ -479,28 +490,38 @@ impl DtmAccess for JtagDtm<'_> {
+             DmiOperation::Read {
+                 address: first_address,
+             },
+-            first_idle.into(),
++            first_idle,
+         )?;
+         self.state.pipelined = true;
+         let mut results = Vec::with_capacity(requests.len());
+         for &(address, idle) in rest {
+-            results.push(self.schedule_dmi_register_access_with_idle(
+-                DmiOperation::Read { address },
+-                idle.into(),
+-            )?);
++            results.push(
++                self.schedule_dmi_register_access_with_idle(DmiOperation::Read { address }, idle)?,
++            );
+         }
+         results.push(self.schedule_dmi_register_access(DmiOperation::NoOp)?);
+         Ok(results)
+     }
+ 
+     fn schedule_write_sequence(&mut self, requests: &[(u64, u32, u8)]) -> Result<(), RiscvError> {
++        let requests: Vec<_> = requests
++            .iter()
++            .map(|&(a, v, idle)| (a, v, u16::from(idle)))
++            .collect();
++        self.schedule_write_sequence_wide(&requests)
++    }
++
++    fn schedule_write_sequence_wide(
++        &mut self,
++        requests: &[(u64, u32, u16)],
++    ) -> Result<(), RiscvError> {
+         if requests.is_empty() {
+             return Ok(());
+         }
+         for &(address, value, idle) in requests {
+             self.schedule_dmi_register_access_with_idle(
+                 DmiOperation::Write { address, value },
+-                idle.into(),
++                idle,
+             )?;
+         }
+         self.schedule_dmi_register_access(DmiOperation::NoOp)?;
+@@ -1421,6 +1442,32 @@ mod tests {
+         assert!(probe.max_idle >= 9);
+     }
+ 
++    #[test]
++    fn wide_register_sequence_preserves_idle_and_read_order() {
++        let mut probe = DmiProbe::new(usize::MAX);
++        let mut state = DtmState {
++            abits: 7,
++            idle_cycles: 15,
++            ..Default::default()
++        };
++        let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++        dtm.wide_abstract_idle = true;
++        let handles = dtm
++            .schedule_read_sequence_wide(&[(4, 0), (5, 300)])
++            .unwrap();
++        let values: Vec<_> = handles
++            .into_iter()
++            .map(|h| dtm.read_deferred_result(h).unwrap().into_u32())
++            .collect();
++        assert_eq!(values, [0xa500_0004, 0xa500_0005]);
++        dtm.schedule_write_sequence_wide(&[(4, 11, 0), (5, 22, 320)])
++            .unwrap();
++        dtm.execute().unwrap();
++        assert_eq!(probe.reads, [4, 5]);
++        assert_eq!(probe.writes, [(4, 11), (5, 22)]);
++        assert_eq!(probe.max_idle, 335);
++    }
++
+     #[test]
+     fn dmi_busy_does_not_replay_a_side_effecting_write_stream() {
+         let mut probe = DmiProbe::new(usize::MAX);
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+index bcfbce8..56365cb 100644
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -120,6 +120,42 @@ pub trait DtmAccess: fmt::Debug {
+         Ok(())
+     }
+ 
++    /// Queue register reads with extended adaptive idle counts.
++    fn schedule_read_sequence_wide(
++        &mut self,
++        requests: &[(u64, u16)],
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        let requests: Result<Vec<_>, _> = requests
++            .iter()
++            .map(|&(address, idle)| {
++                u8::try_from(idle).map(|idle| (address, idle)).map_err(|_| {
++                    DebugProbeError::Other("DTM read-sequence idle count exceeds its limit".into())
++                })
++            })
++            .collect();
++        self.schedule_read_sequence(&requests?)
++    }
++
++    /// Queue register writes with extended adaptive idle counts.
++    fn schedule_write_sequence_wide(
++        &mut self,
++        requests: &[(u64, u32, u16)],
++    ) -> Result<(), RiscvError> {
++        let requests: Result<Vec<_>, _> = requests
++            .iter()
++            .map(|&(address, value, idle)| {
++                u8::try_from(idle)
++                    .map(|idle| (address, value, idle))
++                    .map_err(|_| {
++                        DebugProbeError::Other(
++                            "DTM write-sequence idle count exceeds its limit".into(),
++                        )
++                    })
++            })
++            .collect();
++        self.schedule_write_sequence(&requests?)
++    }
++
+     /// Queue repeated writes to an autoexec register, with additional idle clocks.
+     fn schedule_write_repeated(
+         &mut self,
+diff --git a/probe-rs/src/probe/bits.rs b/probe-rs/src/probe/bits.rs
+index 9eefa36..f5bbb62 100644
+--- a/probe-rs/src/probe/bits.rs
++++ b/probe-rs/src/probe/bits.rs
+@@ -42,16 +42,9 @@ impl BitSequence {
+ 
+     /// Build a sequence from `bytes`, using `len` bits in LSB-first byte order.
+     pub fn from_bytes(bytes: &[u8], len: usize) -> Self {
+-        let mut sequence = Self::with_capacity(len);
+-        for byte in bytes {
+-            for i in 0..8 {
+-                if sequence.len() == len {
+-                    return sequence;
+-                }
+-                sequence.0.push(byte & (1 << i) != 0);
+-            }
+-        }
+-        sequence
++        let mut bits = BitVec::from_slice(&bytes[..bytes.len().min(len.div_ceil(8))]);
++        bits.truncate(len);
++        Self(bits)
+     }
+ 
+     /// Build a sequence that repeats one bit value.
+@@ -129,6 +122,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn from_bytes_handles_partial_and_short_inputs() {
++        let bytes = [0x96, 0xf1, 0x28, 0x6d, 0xaa, 0xc3, 0x55, 0xff];
++        for length in 0..=72 {
++            let expected: Vec<_> = bytes
++                .iter()
++                .flat_map(|byte| (0..8).map(move |bit| byte & (1 << bit) != 0))
++                .take(length)
++                .collect();
++            assert_eq!(
++                BitSequence::from_bytes(&bytes, length)
++                    .iter()
++                    .collect::<Vec<_>>(),
++                expected
++            );
++        }
++        assert!(BitSequence::from_bytes(&[], 41).is_empty());
++    }
++
+     #[test]
+     fn repeat_builds_a_sequence_of_one_bit() {
+         let sequence = BitSequence::repeat(true, 51);
+diff --git a/probe-rs/src/probe/jtag/chain.rs b/probe-rs/src/probe/jtag/chain.rs
+index 95f78da..ffee9d1 100644
+--- a/probe-rs/src/probe/jtag/chain.rs
++++ b/probe-rs/src/probe/jtag/chain.rs
+@@ -264,6 +264,10 @@ impl<'p> JtagChain<'p> {
+         let params = self.probe.chain_state().chain_params;
+         let drpre = params.drpre;
+         let dr_len = dr.len();
++        if drpre == 0 && params.drpost == 0 {
++            batch.enter(TapState::ShiftDr);
++            return batch.exchange(dr.clone());
++        }
+         let mut data = BitSequence::repeat(false, drpre);
+         data.extend(dr);
+         data.extend(&BitSequence::repeat(false, params.drpost));
+diff --git a/probe-rs/src/probe/jtag/mod.rs b/probe-rs/src/probe/jtag/mod.rs
+index 5b0dcb2..3dec792 100644
+--- a/probe-rs/src/probe/jtag/mod.rs
++++ b/probe-rs/src/probe/jtag/mod.rs
+@@ -25,7 +25,7 @@ pub mod chain;
+ pub mod dap;
+ pub use chain::JtagChain;
+ 
+-use bitvec::{slice::BitSlice, vec::BitVec};
++use bitvec::{field::BitField, slice::BitSlice, vec::BitVec};
+ 
+ use super::{
+     Batch, BatchExecutionError, BitSequence, CommandResult, DebugProbe, DebugProbeError, Handle,
+@@ -546,10 +546,12 @@ pub(crate) fn distribute_captures<'a>(
+             ));
+         };
+         offset += len;
+-        results.push(
+-            id,
+-            CommandResult::VecU8(captured_bits_to_bytes(bits.iter().map(|b| *b))),
+-        );
++        let bytes = if (1..=64).contains(&len) {
++            bits.load_le::<u64>().to_le_bytes()[..len.div_ceil(8)].to_vec()
++        } else {
++            captured_bits_to_bytes(bits.iter().map(|b| *b))
++        };
++        results.push(id, CommandResult::VecU8(bytes));
+     }
+ 
+     Ok(results)
+@@ -633,6 +635,27 @@ mod tests {
+         TapState::PauseDr,
+     ];
+ 
++    #[test]
++    fn captured_results_preserve_unaligned_and_long_scans() {
++        let mut batch = JtagBatch::new();
++        let mut captures = BitVec::new();
++        let mut handles = Vec::new();
++        let mut expected = Vec::new();
++        for len in [3, 41, 0, 64, 73] {
++            let sequence = BitSequence::from_bytes(
++                &[0x96, 0xa5, 0x3c, 0x81, 0x7e, 0xf0, 0x19, 0x55, 0xc3, 0x01],
++                len,
++            );
++            captures.extend(sequence.iter());
++            handles.push(batch.exchange(sequence.clone()));
++            expected.push(sequence);
++        }
++        let mut results = distribute_captures(batch.iter(), &captures, Results::new()).unwrap();
++        for (handle, sequence) in handles.into_iter().zip(expected) {
++            assert_eq!(results.take(handle).unwrap(), sequence);
++        }
++    }
++
+     impl FullTapState {
+         fn is_capture(self) -> bool {
+             matches!(self, Self::CaptureDr | Self::CaptureIr)

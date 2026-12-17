@@ -1,0 +1,114 @@
+diff --git a/src/spiFlashdb.hpp b/src/spiFlashdb.hpp
+--- a/src/spiFlashdb.hpp
++++ b/src/spiFlashdb.hpp
+@@ -170,6 +170,23 @@
+ 		.quad_mask = 0,
+ 		.global_lock = false,
+ 	}},
++	{0x0b4018, {
++		/* XTX XT25F128F Rev 1.2, 128 Mbit (also the ID of XT25F128B). */
++		.manufacturer = "XTX",
++		.model = "XT25F128B/F",
++		.nr_sector = 256,
++		.sector_erase = true,
++		.subsector_erase = true,
++		.has_extended = false,
++		.tb_otp = false,
++		.tb_offset = 0,
++		.tb_register = NONER,
++		.bp_len = 0, // protection is checked with the three status registers
++		.bp_offset = {0, 0, 0, 0},
++		.quad_register = NONER,
++		.quad_mask = 0,
++		.global_lock = false,
++	}},
+ 	{0x202014, {
+ 		/* https://pdf1.alldatasheet.com/datasheet-pdf/download/22807/STMICROELECTRONICS/M25P80.html */
+ 		.manufacturer = "ST",
+diff --git a/src/spiFlash.hpp b/src/spiFlash.hpp
+--- a/src/spiFlash.hpp
++++ b/src/spiFlash.hpp
+@@ -166,6 +166,7 @@
+ 		bool epcql_status_ok();
+ 		bool at25ff041a_unprotected(uint8_t sr1);
+ 		bool gd25q128_unprotected();
++		bool xt25f128_unprotected();
+ 		bool supports_block_protection();
+ 
+ 	public:
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -89,6 +89,8 @@
+ 
+ constexpr uint32_t at25ff041a_jedec = 0x1f4408;
+ constexpr uint32_t gd25q128_jedec = 0xc84018;
++constexpr uint32_t xt25f128_jedec = 0x0b4018;
++constexpr uint8_t xt25f128_read_sr3 = 0x15;
+ constexpr uint32_t mx25u25645g_jedec = 0xc22539;
+ constexpr uint32_t mx25um51245g_jedec = 0xc2803a;
+ constexpr unsigned epcql1024_die_bytes = 32U << 20;
+@@ -182,6 +184,8 @@
+ 		return -1;
+ 	if ((_jedec_id >> 8) == gd25q128_jedec && !gd25q128_unprotected())
+ 		return -1;
++	if ((_jedec_id >> 8) == xt25f128_jedec && !xt25f128_unprotected())
++		return -1;
+ 	if (!supports_block_protection())
+ 		return -1;
+ 	if (!skip_bp_check) {
+@@ -488,6 +492,23 @@
+ 	return true;
+ }
+ 
++bool SPIFlash::xt25f128_unprotected()
++{
++	uint8_t sr1 = 0, sr2 = 0, sr3 = 0;
++	if (_spi->spi_put(FLASH_RDSR, nullptr, &sr1, 1) != 0 ||
++	    _spi->spi_put(FLASH_RDCR, nullptr, &sr2, 1) != 0 ||
++	    _spi->spi_put(xt25f128_read_sr3, nullptr, &sr3, 1) != 0) {
++		printError("XT25F128B/F: could not read protection registers");
++		return false;
++	}
++	// B and F share a JEDEC ID. B has WPS in SR2 and no SR3 command.
++	if ((sr1 & 0x7c) || (sr2 & 0x50) || (sr3 != 0xff && (sr3 & 0x04))) {
++		printError("XT25F128B/F: erase/program requires an unprotected array");
++		return false;
++	}
++	return true;
++}
++
+ bool SPIFlash::prepare_flash(const int base_addr, const int len)
+ {
+ 	/* If flash not already detected: do that here */
+@@ -526,6 +547,8 @@
+ 			return at25ff041a_unprotected(_status);
+ 		if ((_jedec_id >> 8) == gd25q128_jedec)
+ 			return gd25q128_unprotected();
++		if ((_jedec_id >> 8) == xt25f128_jedec)
++			return xt25f128_unprotected();
+ 		if (!supports_block_protection())
+ 			return false;
+ 		if (_flash_model->bp_len != 0) {
+@@ -1021,6 +1044,10 @@
+ 		printError("EPCS: automatic protection changes are unsupported");
+ 		return -1;
+ 	}
++	if ((_jedec_id >> 8) == xt25f128_jedec) {
++		printError("XT25F128B/F: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	if ((_jedec_id >> 8) == gd25q128_jedec) {
+ 		printError("GD25Q128: automatic protection changes are unsupported");
+ 		return -1;
+@@ -1058,6 +1085,10 @@
+  */
+ int SPIFlash::enable_protection(uint8_t protect_code)
+ {
++	if ((_jedec_id >> 8) == xt25f128_jedec) {
++		printError("XT25F128B/F: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	if ((_jedec_id >> 8) == gd25q128_jedec) {
+ 		printError("GD25Q128: automatic protection changes are unsupported");
+ 		return -1;

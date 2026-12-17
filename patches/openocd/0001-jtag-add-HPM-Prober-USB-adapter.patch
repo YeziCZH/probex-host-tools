@@ -1,0 +1,459 @@
+From 4c0e70b168ddc6dbaae921b2167c6c62ce5007ea Mon Sep 17 00:00:00 2001
+From: Fan YANG <helloeagleyang@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 15:02:24 +0800
+Subject: [PATCH 1/3] jtag: add HPM Prober USB adapter
+
+Add the high-level USB protocol driver, transport selection for JTAG and cJTAG, and single-TAP discovery. Expose runtime controls and report firmware capabilities for probe-side memory engines.
+---
+ configure.ac                  |   1 +
+ src/jtag/core.c               |  30 ++++
+ src/jtag/drivers/Makefile.am  |   4 +
+ src/jtag/drivers/hpm_prober.c | 274 ++++++++++++++++++++++++++++++++++
+ src/jtag/drivers/hpm_prober.h |  37 +++++
+ src/jtag/interface.h          |   1 +
+ src/jtag/interfaces.c         |   3 +
+ tcl/interface/hpm-prober.cfg  |   6 +
+ 8 files changed, 356 insertions(+)
+ create mode 100644 src/jtag/drivers/hpm_prober.c
+ create mode 100644 src/jtag/drivers/hpm_prober.h
+ create mode 100644 tcl/interface/hpm-prober.cfg
+
+diff --git a/configure.ac b/configure.ac
+index defdf6125..5f5e7a4ca 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -145,6 +145,7 @@ m4_define([USB1_ADAPTERS],
+ 	[[rlink], [Raisonance RLink JTAG Programmer], [RLINK]],
+ 	[[usbprog], [USBProg JTAG Programmer], [USBPROG]],
+ 	[[esp_usb_jtag], [Espressif JTAG Programmer], [ESP_USB_JTAG]],
++	[[hpm_prober], [HPM Prober JTAG], [HPM_PROBER]],
+ 	[[eud], [Qualcomm Embedded USB Debugger], [EUD]],
+ 	[[cmsis_dap_v2], [CMSIS-DAP v2 compliant dongle (USB bulk)], [CMSIS_DAP_USB]]])
+ 
+diff --git a/src/jtag/core.c b/src/jtag/core.c
+index 236614631..020b33507 100644
+--- a/src/jtag/core.c
++++ b/src/jtag/core.c
+@@ -23,6 +23,7 @@
+ #include "jtag.h"
+ #include "swd.h"
+ #include "interface.h"
++#include "drivers/hpm_prober.h"
+ #include <transport/transport.h>
+ #include <helper/jep106.h>
+ #include "helper/system.h"
+@@ -1504,6 +1505,35 @@ int jtag_init_inner(struct command_context *cmd_ctx)
+ 
+ 	LOG_DEBUG("Init JTAG chain");
+ 
++	if (hpm_probex_active()) {
++		/* The probe owns the TAP state machine and reports a real discovered ID.
++		 * Raw scan-chain interrogation is unavailable in the high-level tunnel. */
++		uint8_t request[] = { 1 }, reply[64];
++		unsigned int length = sizeof(reply);
++		tap = jtag_tap_next_enabled(NULL);
++		if (!tap || jtag_tap_next_enabled(tap)) {
++			LOG_ERROR("hpm_prober requires exactly one configured TAP");
++			return ERROR_JTAG_INIT_FAILED;
++		}
++		if (hpm_probex_exchange(1, request, sizeof(request), reply, &length) != ERROR_OK || length < 27) {
++			LOG_ERROR("hpm_prober could not discover the target DTM");
++			return ERROR_JTAG_INIT_FAILED;
++		}
++		uint32_t id = reply[13] | ((uint32_t)reply[14] << 8) |
++			((uint32_t)reply[15] << 16) | ((uint32_t)reply[16] << 24);
++		if (!(id & 1) || id == UINT32_MAX) {
++			LOG_ERROR("hpm_prober returned an invalid target IDCODE 0x%08" PRIx32, id);
++			return ERROR_JTAG_INIT_FAILED;
++		}
++		tap->has_idcode = true;
++		tap->idcode = id;
++		jtag_examine_chain_display(LOG_LVL_INFO, "tap/device found", tap->dotted_name, id);
++		if (!jtag_examine_chain_match_tap(tap))
++			return ERROR_JTAG_INIT_FAILED;
++		jtag_notify_event(JTAG_TAP_EVENT_SETUP);
++		return ERROR_OK;
++	}
++
+ 	tap = jtag_tap_next_enabled(NULL);
+ 	if (!tap) {
+ 		/* Once JTAG itself is properly set up, and the scan chain
+diff --git a/src/jtag/drivers/Makefile.am b/src/jtag/drivers/Makefile.am
+index d259733f3..aa426890b 100644
+--- a/src/jtag/drivers/Makefile.am
++++ b/src/jtag/drivers/Makefile.am
+@@ -108,6 +108,10 @@ endif
+ if PRESTO
+ DRIVERFILES += %D%/presto.c
+ endif
++if HPM_PROBER
++DRIVERFILES += %D%/hpm_prober.c
++endif
++
+ if ESP_USB_JTAG
+ DRIVERFILES += %D%/esp_usb_jtag.c
+ endif
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+new file mode 100644
+index 000000000..2917214f6
+--- /dev/null
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* HPM Prober high-level RISC-V debug tunnel over USB. */
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include <limits.h>
++#include <string.h>
++#include <jtag/adapter.h>
++#include <jtag/interface.h>
++#include <jtag/commands.h>
++#include <helper/time_support.h>
++#include "hpm_prober.h"
++#include "libusb_helper.h"
++
++#define HPM_MAX_PAYLOAD 8192
++#define HPM_EP_OUT 0x02
++#define HPM_EP_IN 0x81
++
++static struct libusb_device_handle *device;
++static unsigned int packet_size;
++static unsigned int max_payload = HPM_MAX_PAYLOAD;
++static int failure;
++static int actual_khz = 1000;
++static uint8_t transport_type = 1;
++static bool configured;
++static bool feature_enabled[HPM_PROBER_FEATURE_COUNT] = {true, true, true};
++static const char *const feature_names[HPM_PROBER_FEATURE_COUNT] = {
++	"sba", "progbuf", "abstract"
++};
++static uint32_t firmware_capabilities[2];
++static bool capabilities_known[2];
++
++bool hpm_probex_active(void) { return device != NULL; }
++bool hpm_probex_feature_enabled(enum hpm_probex_feature feature)
++{
++	return (unsigned int)feature < HPM_PROBER_FEATURE_COUNT && feature_enabled[feature];
++}
++unsigned int hpm_probex_max_payload(void) { return max_payload; }
++
++int hpm_probex_exchange(uint8_t tunnel, const uint8_t *payload, unsigned int size,
++		uint8_t *reply, unsigned int *reply_size)
++{
++	uint8_t frame[HPM_MAX_PAYLOAD + 4];
++	int transferred = 0;
++	if (size > max_payload || !size || failure || !device)
++		return ERROR_FAIL;
++	frame[0] = tunnel;
++	frame[1] = 0;
++	frame[2] = size & 0xff;
++	frame[3] = size >> 8;
++	memcpy(frame + 4, payload, size);
++	int length = size + 4;
++	int ret = jtag_libusb_bulk_write(device, HPM_EP_OUT, (char *)frame, length,
++		LIBUSB_TIMEOUT_MS, &transferred);
++	if (ret != ERROR_OK || transferred != length)
++		goto io_error;
++	/* The firmware terminates each request on a short packet, including ZLP. */
++	if (packet_size && length % packet_size == 0) {
++		ret = jtag_libusb_bulk_write(device, HPM_EP_OUT, (char *)frame, 0,
++			LIBUSB_TIMEOUT_MS, &transferred);
++		if (ret != ERROR_OK)
++			goto io_error;
++	}
++	ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame, sizeof(frame),
++		LIBUSB_TIMEOUT_MS, &transferred);
++	if (ret != ERROR_OK || transferred < 6)
++		goto io_error;
++	unsigned int n = frame[2] | (frame[3] << 8);
++	if (frame[0] != tunnel || (frame[1] & ~0x04) != 1 || n + 4 != (unsigned int)transferred ||
++			n < 2 || frame[4] != payload[0] || n > *reply_size) {
++		LOG_ERROR("hpm_prober: malformed response; reconnect the probe");
++		failure = 1;
++		return ERROR_FAIL;
++	}
++	if (frame[5] != 0) {
++		LOG_ERROR("hpm_prober: tunnel 0x%02x opcode 0x%02x returned status 0x%02x",
++			tunnel, payload[0], frame[5]);
++		return ERROR_FAIL;
++	}
++	/* Missing extension words in older firmware describe no capabilities. */
++	if (tunnel == 1 && payload[0] == 1 && n >= 27) {
++		firmware_capabilities[0] = frame[13] | ((uint32_t)frame[14] << 8) |
++			((uint32_t)frame[15] << 16) | ((uint32_t)frame[16] << 24);
++		capabilities_known[0] = true;
++		capabilities_known[1] = true;
++		firmware_capabilities[1] = 0;
++		if (n >= 31)
++			firmware_capabilities[1] = frame[31] | ((uint32_t)frame[32] << 8) |
++				((uint32_t)frame[33] << 16) | ((uint32_t)frame[34] << 24);
++	}
++	memcpy(reply, frame + 4, n);
++	*reply_size = n;
++	return ERROR_OK;
++io_error:
++	LOG_ERROR("hpm_prober: USB transfer failed or was short; reconnect the probe");
++	failure = 1;
++	return ERROR_FAIL;
++}
++
++static int hpm_execute_queue(struct jtag_command *queue)
++{
++	for (struct jtag_command *cmd = queue; cmd; cmd = cmd->next) {
++		if (cmd->type == JTAG_RESET && cmd->cmd.reset->trst <= 0 &&
++				cmd->cmd.reset->srst <= 0)
++			continue;
++		if (cmd->type == JTAG_SLEEP) {
++			alive_sleep((cmd->cmd.sleep->us + 999) / 1000);
++			continue;
++		}
++		LOG_ERROR("hpm_prober: raw JTAG commands and TRST/SRST pin control are unsupported");
++		return ERROR_JTAG_QUEUE_FAILED;
++	}
++	return ERROR_OK;
++}
++static int hpm_speed(int khz)
++{
++	if (khz <= 0 || khz > INT_MAX / 1000)
++		return ERROR_FAIL;
++	if (configured) {
++		LOG_ERROR("hpm_prober: runtime speed changes are unsupported; restart OpenOCD");
++		return ERROR_FAIL;
++	}
++	uint32_t hz = (uint32_t)khz * 1000;
++	uint8_t req[] = { 0x21, transport_type, hz, hz >> 8, hz >> 16, hz >> 24 };
++	uint8_t rep[11];
++	unsigned int n = sizeof(rep);
++	if (hpm_probex_exchange(0, req, sizeof(req), rep, &n) != ERROR_OK ||
++			n != sizeof(rep) || rep[2] != transport_type)
++		return ERROR_FAIL;
++	uint32_t got = rep[7] | ((uint32_t)rep[8] << 8) | ((uint32_t)rep[9] << 16) | ((uint32_t)rep[10] << 24);
++	actual_khz = got / 1000;
++	configured = true;
++	LOG_INFO("hpm_prober: configured %s clock %u Hz", transport_type == 1 ? "JTAG" : "cJTAG", got);
++	return ERROR_OK;
++}
++static int hpm_khz(int khz, int *speed)
++{
++	if (khz <= 0 || khz > INT_MAX / 1000)
++		return ERROR_FAIL;
++	*speed = khz;
++	return ERROR_OK;
++}
++static int hpm_speed_div(int speed, int *khz)
++{
++	(void)speed;
++	*khz = actual_khz;
++	return ERROR_OK;
++}
++static int hpm_init(void)
++{
++	static const uint16_t vids[] = { 0x34b7, 0x34b7, 0 };
++	static const uint16_t pids[] = { 0x8003, 0xe001, 0 };
++	failure = 0;
++	configured = false;
++	memset(capabilities_known, 0, sizeof(capabilities_known));
++	max_payload = HPM_MAX_PAYLOAD;
++
++	if (jtag_libusb_open(vids, pids, NULL, &device, NULL) != ERROR_OK) {
++		LOG_ERROR("hpm_prober: cannot open probe");
++		return ERROR_FAIL;
++	}
++	libusb_set_auto_detach_kernel_driver(device, 1);
++	if (libusb_claim_interface(device, 0) != LIBUSB_SUCCESS) {
++		LOG_ERROR("hpm_prober: cannot claim USB interface 0");
++		goto fail;
++	}
++	int ps = libusb_get_max_packet_size(libusb_get_device(device), HPM_EP_OUT);
++	if (ps <= 0) {
++		LOG_ERROR("hpm_prober: cannot determine endpoint packet size");
++		goto release;
++	}
++	packet_size = ps;
++	/* Discard replies left by a previous host before establishing the session. */
++	uint8_t discard[HPM_MAX_PAYLOAD + 4];
++	int transferred;
++	while (libusb_bulk_transfer(device, HPM_EP_IN, discard, sizeof(discard), &transferred, 10) == 0 && transferred > 0)
++		;
++	uint8_t hello[] = { 1, 1, 1, 0, 0, 0x20 };
++	uint8_t rep[32];
++	unsigned int n = sizeof(rep);
++	if (hpm_probex_exchange(0, hello, sizeof(hello), rep, &n) != ERROR_OK || n != 11 || rep[2] != 1 ||
++			(rep[5] | (rep[6] << 8)) < 64) {
++		LOG_ERROR("hpm_prober: incompatible protocol or payload limit");
++		goto release;
++	}
++	max_payload = rep[5] | (rep[6] << 8);
++	if (max_payload > HPM_MAX_PAYLOAD)
++		max_payload = HPM_MAX_PAYLOAD;
++	return ERROR_OK;
++release:
++	libusb_release_interface(device, 0);
++fail:
++	jtag_libusb_close(device);
++	device = NULL;
++	return ERROR_FAIL;
++}
++static int hpm_quit(void)
++{
++	if (device) {
++		if (!failure) {
++			uint8_t req[] = { 0x23 }, rep[16];
++			unsigned int n = sizeof(rep);
++			hpm_probex_exchange(0, req, sizeof(req), rep, &n);
++		}
++		libusb_release_interface(device, 0);
++		jtag_libusb_close(device);
++		device = NULL;
++	}
++	memset(capabilities_known, 0, sizeof(capabilities_known));
++	return ERROR_OK;
++}
++/* The adapter's DMI bridge is required for operation; these switches control
++ * only the optional probe-side memory offloads. */
++COMMAND_HANDLER(hpm_feature_command)
++{
++	if (CMD_ARGC > 2)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	int first = 0, last = HPM_PROBER_FEATURE_COUNT;
++	if (CMD_ARGC > 0) {
++		for (first = 0; first < HPM_PROBER_FEATURE_COUNT; first++) {
++			if (!strcmp(CMD_ARGV[0], feature_names[first]))
++				break;
++		}
++		if (first == HPM_PROBER_FEATURE_COUNT)
++			return ERROR_COMMAND_SYNTAX_ERROR;
++		last = first + 1;
++	}
++	if (CMD_ARGC == 2)
++		COMMAND_PARSE_ON_OFF(CMD_ARGV[1], feature_enabled[first]);
++
++	for (int i = first; i < last; i++) {
++		unsigned int word = i == HPM_PROBER_FEATURE_ABSTRACT ? 1 : 0;
++		unsigned int bit = i == HPM_PROBER_FEATURE_SBA ? 30 :
++			(i == HPM_PROBER_FEATURE_PROGBUF ? 19 : 8);
++		const char *firmware = !capabilities_known[word] ? "unknown" :
++			(firmware_capabilities[word] & (1UL << bit)) ? "supported" : "unsupported";
++		command_print(CMD, "%s: %s (firmware: %s)", feature_names[i],
++			feature_enabled[i] ? "on" : "off", firmware);
++	}
++	return ERROR_OK;
++}
++
++COMMAND_HANDLER(hpm_transport_command)
++{
++	if (CMD_ARGC != 1)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	if (!strcmp(CMD_ARGV[0], "jtag"))
++		transport_type = 1;
++	else if (!strcmp(CMD_ARGV[0], "cjtag"))
++		transport_type = 2;
++	else
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	return ERROR_OK;
++}
++static const struct command_registration hpm_subcommands[] = {
++	{ .name = "feature", .handler = hpm_feature_command, .mode = COMMAND_ANY,
++	  .help = "Query or enable probe-side memory offloads", .usage = "[sba|progbuf|abstract [on|off]]" },
++	{ .name = "transport", .handler = hpm_transport_command, .mode = COMMAND_CONFIG,
++	  .help = "Select physical four-wire JTAG or two-wire cJTAG", .usage = "jtag|cjtag" },
++	COMMAND_REGISTRATION_DONE
++};
++static const struct command_registration hpm_commands[] = {
++	{ .name = "hpm_prober", .mode = COMMAND_ANY, .chain = hpm_subcommands,
++	  .help = "HPM Prober configuration", .usage = "" },
++	COMMAND_REGISTRATION_DONE
++};
++static struct jtag_interface hpm_jtag = { .execute_queue = hpm_execute_queue };
++struct adapter_driver hpm_probex_adapter_driver = {
++	.name = "hpm_prober", .transport_ids = TRANSPORT_JTAG,
++	.transport_preferred_id = TRANSPORT_JTAG, .commands = hpm_commands,
++	.init = hpm_init, .quit = hpm_quit, .speed = hpm_speed,
++	.khz = hpm_khz, .speed_div = hpm_speed_div, .jtag_ops = &hpm_jtag,
++};
+diff --git a/src/jtag/drivers/hpm_prober.h b/src/jtag/drivers/hpm_prober.h
+new file mode 100644
+index 000000000..95423bf54
+--- /dev/null
++++ b/src/jtag/drivers/hpm_prober.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef OPENOCD_JTAG_DRIVERS_HPM_PROBER_H
++#define OPENOCD_JTAG_DRIVERS_HPM_PROBER_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <helper/log.h>
++
++enum hpm_probex_feature {
++	HPM_PROBER_FEATURE_SBA,
++	HPM_PROBER_FEATURE_PROGBUF,
++	HPM_PROBER_FEATURE_ABSTRACT,
++	HPM_PROBER_FEATURE_COUNT,
++};
++
++#if defined(BUILD_HPM_PROBER) && BUILD_HPM_PROBER == 1
++bool hpm_probex_active(void);
++bool hpm_probex_feature_enabled(enum hpm_probex_feature feature);
++unsigned int hpm_probex_max_payload(void);
++int hpm_probex_exchange(uint8_t tunnel, const uint8_t *request, unsigned int request_size,
++	uint8_t *reply, unsigned int *reply_size);
++#else
++static inline bool hpm_probex_active(void) { return false; }
++static inline bool hpm_probex_feature_enabled(enum hpm_probex_feature feature)
++{
++	(void)feature;
++	return false;
++}
++static inline unsigned int hpm_probex_max_payload(void) { return 0; }
++static inline int hpm_probex_exchange(uint8_t tunnel, const uint8_t *request,
++	unsigned int request_size, uint8_t *reply, unsigned int *reply_size)
++{
++	(void)tunnel; (void)request; (void)request_size; (void)reply; (void)reply_size;
++	return ERROR_FAIL;
++}
++#endif
++#endif
+diff --git a/src/jtag/interface.h b/src/jtag/interface.h
+index 568d8b29d..d4089de15 100644
+--- a/src/jtag/interface.h
++++ b/src/jtag/interface.h
+@@ -396,6 +396,7 @@ extern struct adapter_driver cmsis_dap_adapter_driver;
+ extern struct adapter_driver dmem_dap_adapter_driver;
+ extern struct adapter_driver dummy_adapter_driver;
+ extern struct adapter_driver ep93xx_adapter_driver;
++extern struct adapter_driver hpm_probex_adapter_driver;
+ extern struct adapter_driver esp_usb_adapter_driver;
+ extern struct adapter_driver eud_adapter_driver;
+ extern struct adapter_driver ft232r_adapter_driver;
+diff --git a/src/jtag/interfaces.c b/src/jtag/interfaces.c
+index 8d2d1711e..ad218d0fd 100644
+--- a/src/jtag/interfaces.c
++++ b/src/jtag/interfaces.c
+@@ -77,6 +77,9 @@ struct adapter_driver *adapter_drivers[] = {
+ #if BUILD_EP93XX == 1
+ 		&ep93xx_adapter_driver,
+ #endif
++#if BUILD_HPM_PROBER == 1
++		&hpm_probex_adapter_driver,
++#endif
+ #if BUILD_ESP_USB_JTAG == 1
+ 		&esp_usb_adapter_driver,
+ #endif
+diff --git a/tcl/interface/hpm-prober.cfg b/tcl/interface/hpm-prober.cfg
+new file mode 100644
+index 000000000..00580560e
+--- /dev/null
++++ b/tcl/interface/hpm-prober.cfg
+@@ -0,0 +1,6 @@
++# HPM Prober high-level RISC-V adapter. For two-wire connections, use
++# `hpm_prober transport cjtag` after sourcing this file and before init.
++adapter driver hpm_prober
++transport select jtag
++hpm_prober transport jtag
++adapter speed 1000
+-- 
+2.43.0
+

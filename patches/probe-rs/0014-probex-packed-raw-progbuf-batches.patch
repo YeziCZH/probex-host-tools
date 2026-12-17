@@ -1,0 +1,460 @@
+Subject: [PATCH] probe-rs: batch ProbeX raw Program Buffer data windows
+
+Select the largest usable RV32 data window and bound checked batches by
+the packed clock budget. Keep the DMI and AbstractCS checks for each
+trigger and give packed batches a harmless leading NOP.
+
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -2143,7 +2143,12 @@
+             }
+             requests.push((Abstractcs::ADDRESS_OFFSET, status_idle));
+         }
+-        let results = self.dtm.schedule_read_sequence_wide(&requests)?;
++        let results = if words > 1 {
++            self.dtm
++                .schedule_checked_progbuf_reads(&requests, status_idle)?
++        } else {
++            self.dtm.schedule_read_sequence_wide(&requests)?
++        };
+         if results.len() != requests.len() {
+             return Err(
+                 DebugProbeError::Other("missing Program Buffer read responses".into()).into(),
+@@ -2388,9 +2393,9 @@
+                 .checked_mul(4)
+                 .and_then(|length| address.checked_add(length))
+                 .is_some_and(|end| end <= u32::MAX as u64)
+-            && let Some(words) = self.progbuf_multiword_words::<V>(data.len())
++            && let Some((words, compressed)) = self.progbuf_multiword_layout::<V>(data.len())?
+         {
+-            offset = self.read_multiple_progbuf_multiword(address, data, words)?;
++            offset = self.read_multiple_progbuf_multiword(address, data, words, compressed)?;
+             if offset == data.len() {
+                 return Ok(());
+             }
+@@ -2400,9 +2405,11 @@
+         self.read_multiple_progbuf_single(address, &mut data[offset..])
+     }
+ 
+-    /// Number of RV32 words one Program Buffer execution can move through the
+-    /// hart-visible data window, or `None` when the single-word path applies.
+-    fn progbuf_multiword_words<V: RiscvValue32>(&self, count: usize) -> Option<usize> {
++    /// Select the largest RV32 data window and the instruction encoding that fits it.
++    fn progbuf_multiword_layout<V: RiscvValue32>(
++        &mut self,
++        count: usize,
++    ) -> Result<Option<(usize, bool)>, RiscvError> {
+         let checked = self.dtm.checked_progbuf_pacing().is_some();
+         // Amortize the data-window setup and trigger verification on bulk transfers.
+         let min_words = if checked { 128 } else { 16 };
+@@ -2414,30 +2421,86 @@
+             || !self.state.supports_autoexec
+             || (!checked && !self.state.memory_access_config.progbuf_multiword())
+         {
+-            return None;
++            return Ok(None);
+         }
+ 
+-        let dataaddr = self.progbuf_data_address()?;
++        let Some(dataaddr) = self.progbuf_data_address() else {
++            return Ok(None);
++        };
+         let max_window = ((2048 - dataaddr) / 4) as usize;
+-        let mut words = (self.state.data_register_count as usize)
++        let max_words = (self.state.data_register_count as usize)
+             .min(self.state.datasize as usize)
+             .min(4)
+             .min(max_window);
+-
+-        while words >= 2 {
+-            let program_len = 2 * words + 1;
+-            let fits = if self.state.implicit_ebreak {
+-                program_len <= self.state.progbuf_size as usize
+-            } else {
+-                program_len < self.state.progbuf_size as usize
++        let entries = self.state.progbuf_size as usize
++            - usize::from(!self.state.implicit_ebreak && self.state.progbuf_size != 0);
++        let full_words = max_words.min(entries.saturating_sub(1) / 2);
++        let compact_words = max_words.min(entries.saturating_mul(2).saturating_sub(1) / 3);
++
++        // Read misa only when C can increase the useful words per trigger.
++        if checked && compact_words >= 2 && compact_words > full_words {
++            let misa = match self.read_csr(Misa::ADDRESS_OFFSET as u16) {
++                Ok(misa) => misa,
++                Err(RiscvError::AbstractCommand(
++                    AbstractCommandErrorKind::NotSupported | AbstractCommandErrorKind::Exception,
++                )) => 0,
++                Err(error) => return Err(error),
+             };
+-            if fits {
+-                return Some(words);
++            if HartIsa::from_misa(misa).is_some_and(|isa| isa.has_extension('C'))
++                && self.progbuf_data_trigger_supported(compact_words)?
++            {
++                return Ok(Some((compact_words, true)));
+             }
+-            words -= 1;
+         }
+ 
+-        None
++        if full_words < 2 || (checked && !self.progbuf_data_trigger_supported(full_words)?) {
++            return Ok(None);
++        }
++        Ok(Some((full_words, false)))
++    }
++
++    fn progbuf_multiword_program(
++        dataaddr: u32,
++        words: usize,
++        compressed: bool,
++        read: bool,
++    ) -> Vec<u32> {
++        let mut halfwords = Vec::with_capacity(4 * words + 2);
++        let wide = |bits: u32| [bits as u16, (bits >> 16) as u16];
++        for index in 0..words {
++            let offset = 4 * index as u32;
++            let window = dataaddr + offset;
++            // The compact register numbers for s0 and s1 are 0 and 1.
++            // In c.lw/c.sw, offsets 0, 4, 8, 12 use instruction bits 6 and 10.
++            let compact_offset = (((index & 1) << 6) | ((index >> 1) << 10)) as u16;
++            if read {
++                if compressed {
++                    halfwords.push(0x4004 | compact_offset); // c.lw s1, offset(s0)
++                } else {
++                    halfwords.extend(wide(assembly::lw(offset as u16, 8, 2, 9)));
++                }
++                halfwords.extend(wide(assembly::sw(window, 0, 2, 9)));
++            } else {
++                halfwords.extend(wide(assembly::lw(window as u16, 0, 2, 9)));
++                if compressed {
++                    halfwords.push(0xc004 | compact_offset); // c.sw s1, offset(s0)
++                } else {
++                    halfwords.extend(wide(assembly::sw(offset, 8, 2, 9)));
++                }
++            }
++        }
++        if compressed {
++            halfwords.push(0x0401 | ((words as u16 * 4) << 2)); // c.addi s0, 4*words
++            if !halfwords.len().is_multiple_of(2) {
++                halfwords.push(0x0001); // c.nop before the normal ebreak
++            }
++        } else {
++            halfwords.extend(wide(assembly::addi(8, 8, (4 * words) as i16)));
++        }
++        halfwords
++            .chunks_exact(2)
++            .map(|pair| u32::from(pair[0]) | (u32::from(pair[1]) << 16))
++            .collect()
+     }
+ 
+     fn progbuf_data_address(&self) -> Option<u32> {
+@@ -2481,6 +2544,7 @@
+         address: u64,
+         data: &mut [V],
+         words: usize,
++        compressed: bool,
+     ) -> Result<usize, RiscvError> {
+         let groups = data.len() / words;
+         if groups < 2 {
+@@ -2490,18 +2554,7 @@
+             return Ok(0);
+         };
+ 
+-        if self.dtm.checked_progbuf_pacing().is_some()
+-            && !self.progbuf_data_trigger_supported(words)?
+-        {
+-            return Ok(0);
+-        }
+-
+-        let mut program = Vec::with_capacity(2 * words + 2);
+-        for index in 0..words {
+-            program.push(assembly::lw((4 * index) as u16, 8, 2, 9));
+-            program.push(assembly::sw(dataaddr + 4 * index as u32, 0, 2, 9));
+-        }
+-        program.push(assembly::addi(8, 8, (4 * words) as i16));
++        let program = Self::progbuf_multiword_program(dataaddr, words, compressed, true);
+         self.schedule_setup_program_buffer(&program)?;
+ 
+         // Prime group 0: s0 = address, then run the program once.
+@@ -2561,8 +2614,8 @@
+     ) -> Result<usize, RiscvError> {
+         let groups = data.len() / words;
+         let pacing = self.dtm.checked_progbuf_pacing();
+-        let max_groups = if pacing.is_some() {
+-            CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS / (words + 1)
++        let max_groups = if let Some(pacing) = pacing {
++            self.dtm.checked_progbuf_batch_groups(words, pacing)
+         } else {
+             128 / words
+         };
+@@ -3224,9 +3277,9 @@
+                 .checked_mul(4)
+                 .and_then(|length| address.checked_add(length))
+                 .is_some_and(|end| end <= u32::MAX as u64)
+-            && let Some(words) = self.progbuf_multiword_words::<V>(data.len())
++            && let Some((words, compressed)) = self.progbuf_multiword_layout::<V>(data.len())?
+         {
+-            offset = self.write_multiple_progbuf_multiword(address, data, words)?;
++            offset = self.write_multiple_progbuf_multiword(address, data, words, compressed)?;
+             if offset == data.len() {
+                 return Ok(());
+             }
+@@ -3243,6 +3296,7 @@
+         address: u64,
+         data: &[V],
+         words: usize,
++        compressed: bool,
+     ) -> Result<usize, RiscvError> {
+         let groups = data.len() / words;
+         if groups < 2 {
+@@ -3252,18 +3306,7 @@
+             return Ok(0);
+         };
+ 
+-        if self.dtm.checked_progbuf_pacing().is_some()
+-            && !self.progbuf_data_trigger_supported(words)?
+-        {
+-            return Ok(0);
+-        }
+-
+-        let mut program = Vec::with_capacity(2 * words + 2);
+-        for index in 0..words {
+-            program.push(assembly::lw((dataaddr + 4 * index as u32) as u16, 0, 2, 9));
+-            program.push(assembly::sw((4 * index) as u32, 8, 2, 9));
+-        }
+-        program.push(assembly::addi(8, 8, (4 * words) as i16));
++        let program = Self::progbuf_multiword_program(dataaddr, words, compressed, false);
+         self.schedule_setup_program_buffer(&program)?;
+ 
+         // Prime group 0: s0 first (clobbers data0), then reload the payload.
+@@ -3324,8 +3367,8 @@
+         let groups = data.len() / words;
+         let group_bytes = (words * 4) as u64;
+         let pacing = self.dtm.checked_progbuf_pacing();
+-        let max_groups = if pacing.is_some() {
+-            CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS / (words + 1)
++        let max_groups = if let Some(pacing) = pacing {
++            self.dtm.checked_progbuf_batch_groups(words, pacing)
+         } else {
+             128 / words
+         };
+@@ -4735,8 +4778,6 @@
+ 
+ /// Timeout for the execution of the program buffer.
+ const PROGBUF_TIMEOUT: Duration = Duration::from_millis(100);
+-// Limit ProbeX Raw data-window bursts, counting the per-group status requests.
+-const CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS: usize = 64;
+ 
+ memory_mapped_bitfield_register! {
+     /// Abstract command register, located at address 0x17
+@@ -4995,13 +5036,22 @@
+         state.data_register_count = 4;
+         state.progbuf_size = 8;
+         state.supports_autoexec = true;
+-        let interface = RiscvCommunicationInterface::new(Box::new(UnusedDtm), &mut state);
++        let mut interface = RiscvCommunicationInterface::new(Box::new(UnusedDtm), &mut state);
+         interface.state.datasize = 1;
+-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), None);
++        assert_eq!(
++            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
++            None
++        );
+         interface.state.datasize = 2;
+-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), Some(2));
++        assert_eq!(
++            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
++            Some((2, false))
++        );
+         interface.state.datasize = 4;
+-        assert_eq!(interface.progbuf_multiword_words::<u32>(128), Some(3));
++        assert_eq!(
++            interface.progbuf_multiword_layout::<u32>(128).unwrap(),
++            Some((3, false))
++        );
+     }
+ 
+     #[test]
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -49,6 +49,7 @@
+     wide_abstract_idle: bool,
+     progbuf_check_each: bool,
+     progbuf_pacing: Option<[u16; 2]>,
++    progbuf_packed_clocks: Option<usize>,
+ }
+ 
+ impl<'f> JtagDtmBuilder<'f> {
+@@ -61,6 +62,7 @@
+             wide_abstract_idle: false,
+             progbuf_check_each: false,
+             progbuf_pacing: None,
++            progbuf_packed_clocks: None,
+         }
+     }
+     pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
+@@ -78,7 +80,12 @@
+         self
+     }
+ 
+-    pub(crate) fn with_checked_progbuf(mut self, clock_hz: Option<u32>) -> Self {
++    pub(crate) fn with_checked_progbuf(
++        mut self,
++        clock_hz: Option<u32>,
++        packed_clocks: Option<usize>,
++    ) -> Self {
++        self.progbuf_packed_clocks = packed_clocks;
+         self.progbuf_check_each = clock_hz.is_some();
+         self.progbuf_pacing = clock_hz.filter(|&hz| hz != 0).and_then(|hz| {
+             // Budget 8 us for autoexec and 1 us for the following status scan.
+@@ -111,6 +118,7 @@
+         dtm.wide_abstract_idle = self.wide_abstract_idle;
+         dtm.progbuf_check_each = self.progbuf_check_each;
+         dtm.progbuf_pacing = self.progbuf_pacing;
++        dtm.progbuf_packed_clocks = self.progbuf_packed_clocks;
+         Ok(RiscvCommunicationInterface::new(
+             Box::new(dtm),
+             &mut state.interface_state,
+@@ -151,6 +159,7 @@
+     wide_abstract_idle: bool,
+     progbuf_check_each: bool,
+     progbuf_pacing: Option<[u16; 2]>,
++    progbuf_packed_clocks: Option<usize>,
+ }
+ 
+ impl<'probe> JtagDtm<'probe> {
+@@ -163,6 +172,7 @@
+             wide_abstract_idle: false,
+             progbuf_check_each: false,
+             progbuf_pacing: None,
++            progbuf_packed_clocks: None,
+         }
+     }
+ 
+@@ -506,6 +516,31 @@
+             .then_some(pacing)
+     }
+ 
++    fn checked_progbuf_batch_groups(&self, words: usize, [command, status]: [u16; 2]) -> usize {
++        let Some(limit) = self.progbuf_packed_clocks else {
++            return 64 / (words + 1);
++        };
++        // A DMI scan shifts 34 data/op bits plus the DMI address, with five
++        // TAP transition clocks. Reserve the two NOPs and the IR select.
++        let scan = self.state.abits as usize + 34 + 5 + usize::from(self.state.idle_cycles);
++        let group = (words + 1) * scan + usize::from(command) + words * usize::from(status);
++        let groups = limit.saturating_sub(2 * scan + usize::from(status) + 64) / group;
++        groups.clamp(1, 126 / (words + 1))
++    }
++
++    fn schedule_checked_progbuf_reads(
++        &mut self,
++        requests: &[(u64, u16)],
++        status_idle: u16,
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        if self.progbuf_packed_clocks.is_some() {
++            // Allow the selected DMI IR and the TAP to settle before a new
++            // checked stream starts consuming DATA registers.
++            self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
++        }
++        self.schedule_read_sequence_wide(requests)
++    }
++
+     fn schedule_checked_progbuf_writes(
+         &mut self,
+         values: &[u32],
+@@ -513,6 +548,9 @@
+         [command_idle, status_idle]: [u16; 2],
+     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+         debug_assert!(values.len().is_multiple_of(words));
++        if words > 1 && self.progbuf_packed_clocks.is_some() {
++            self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
++        }
+         let mut statuses = Vec::with_capacity(values.len() / words);
+         for (group, values) in values.chunks_exact(words).enumerate() {
+             for (index, &value) in values.iter().enumerate() {
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -111,6 +111,20 @@
+         None
+     }
+ 
++    /// Limit checked data-window bursts, including one status scan per group.
++    fn checked_progbuf_batch_groups(&self, words: usize, _pacing: [u16; 2]) -> usize {
++        64 / (words + 1)
++    }
++
++    /// Queue checked Program Buffer reads and their status snapshots.
++    fn schedule_checked_progbuf_reads(
++        &mut self,
++        requests: &[(u64, u16)],
++        _status_idle: u16,
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        self.schedule_read_sequence_wide(requests)
++    }
++
+     /// Queue one status snapshot per autoexec trigger, preserving scan order.
+     fn schedule_checked_progbuf_writes(
+         &mut self,
+diff --git a/probe-rs/src/probe/hpmprobe/jtag.rs b/probe-rs/src/probe/hpmprobe/jtag.rs
+--- a/probe-rs/src/probe/hpmprobe/jtag.rs
++++ b/probe-rs/src/probe/hpmprobe/jtag.rs
+@@ -151,6 +151,21 @@
+         Ok(())
+     }
+ 
++    fn push_packed_idle(&mut self, mut clocks: usize) {
++        while clocks != 0 {
++            if self.packet.clocks == self.max_clocks {
++                self.flush();
++            }
++            let count = clocks.min(self.max_clocks - self.packet.clocks);
++            self.packet.clocks += count;
++            self.packet
++                .request
++                .resize(4 + self.packet.clocks.div_ceil(4), 0);
++            self.packet.reply_len = 4 + self.packet.clocks.div_ceil(8);
++            clocks -= count;
++        }
++    }
++
+     fn push<T: BitStore>(
+         &mut self,
+         tms: bool,
+@@ -453,6 +468,13 @@
+                     "Probe X cJTAG cannot hold the TAP in reset while clocking".into(),
+                 ));
+             }
++            if !tms
++                && encoder.max_clocks != 0
++                && encoder.packet.request[0] == protocol::JTAG_EXECUTE
++            {
++                encoder.push_packed_idle(count as usize);
++                return Ok(());
++            }
+             // Keep large clock requests bounded without allocating their entire length.
+             let mut remaining = count as usize;
+             while remaining != 0 {
+diff --git a/probe-rs/src/probe/hpmprobe/mod.rs b/probe-rs/src/probe/hpmprobe/mod.rs
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -777,12 +777,16 @@
+                 let compact_jtag = four_wire && self.jtag_dr41_batch;
+                 let idle_extra = if compact_jtag { 8 } else { 0 };
+                 let progbuf_clock = four_wire.then_some(self.clock_hz);
++                let packed_clocks = (four_wire && self.jtag_packed_cycles).then(|| {
++                    self.jtag_max_clocks
++                        .min(self.transport.max_payload().saturating_sub(4) * 4)
++                });
+                 Ok(Box::new(
+                     JtagDtmBuilder::new(self)
+                         .with_idle_floor(idle_floor)
+                         .with_idle_extra(idle_extra)
+                         .with_wide_abstract_idle(compact_jtag)
+-                        .with_checked_progbuf(progbuf_clock),
++                        .with_checked_progbuf(progbuf_clock, packed_clocks),
+                 ))
+             }
+         }

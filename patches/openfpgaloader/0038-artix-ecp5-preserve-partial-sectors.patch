@@ -1,0 +1,25 @@
+diff --git a/src/lattice.cpp b/src/lattice.cpp
+--- a/src/lattice.cpp
++++ b/src/lattice.cpp
+@@ -1129,7 +1129,7 @@
+ 		ret = FlashInterface::write(parser->getRecords(), unprotect_flash, true);
+ 	} else {
+ 		ret = FlashInterface::write(offset, _bit->getData(), _bit->getLength() / 8,
+-			unprotect_flash);
++			unprotect_flash, _fpga_family == ECP5_FAMILY);
+ 	}
+ 
+ 	delete _bit;
+diff --git a/src/xilinx.cpp b/src/xilinx.cpp
+--- a/src/xilinx.cpp
++++ b/src/xilinx.cpp
+@@ -984,7 +984,8 @@
+ 	} else {
+ 		const uint8_t *data = bit->getData();
+ 		int length = bit->getLength() / 8;
+-		if (!FlashInterface::write(offset, data, length, unprotect_flash))
++		if (!FlashInterface::write(offset, data, length, unprotect_flash,
++				_fpga_family == ARTIX_FAMILY))
+ 			throw std::runtime_error("SPI flash write failed");
+ 	}
+ }

@@ -1,0 +1,550 @@
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -1988,6 +1988,23 @@
+         self.clear_abstract_command_error()
+     }
+ 
++    fn verify_progbuf_cursor(&mut self, address: u64, bytes: u64) -> Result<(), RiscvError> {
++        let cursor = self.read_register_xlen(registers::S0)?;
++        let expected = address.wrapping_add(bytes);
++        let expected = if self.state.xlen_64 {
++            expected
++        } else {
++            u64::from(expected as u32)
++        };
++        if cursor != expected {
++            return Err(DebugProbeError::Other(format!(
++                "Program Buffer cursor {cursor:#x}, expected {expected:#x}"
++            ))
++            .into());
++        }
++        Ok(())
++    }
++
+     fn cleanup_progbuf(&mut self, s0: bool, s1: bool) -> Result<(), RiscvError> {
+         self.state.invalidate_progbuf_cache();
+         self.stop_progbuf_autoexec()
+@@ -2098,6 +2115,74 @@
+         old.saturating_add(step).saturating_add(1).min(max)
+     }
+ 
++    fn checked_progbuf_status(&mut self, handle: Handle<CommandResult>) -> Result<(), RiscvError> {
++        let status = Abstractcs(self.dtm.read_deferred_result(handle)?.into_u32());
++        if status.busy() {
++            return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
++        }
++        AbstractCommandErrorKind::parse(status)?;
++        Ok(())
++    }
++
++    fn read_checked_progbuf_batch<V: RiscvValue32>(
++        &mut self,
++        data: &mut [V],
++        words: usize,
++        [command_idle, status_idle]: [u16; 2],
++    ) -> Result<(), RiscvError> {
++        debug_assert!(data.len().is_multiple_of(words));
++        let mut requests = Vec::with_capacity(data.len() + data.len() / words);
++        for _ in data.chunks_exact(words) {
++            for index in 0..words {
++                let idle = if index + 1 == words {
++                    command_idle
++                } else {
++                    status_idle
++                };
++                requests.push((Data0::ADDRESS_OFFSET + index as u64, idle));
++            }
++            requests.push((Abstractcs::ADDRESS_OFFSET, status_idle));
++        }
++        let results = self.dtm.schedule_read_sequence_wide(&requests)?;
++        if results.len() != requests.len() {
++            return Err(
++                DebugProbeError::Other("missing Program Buffer read responses".into()).into(),
++            );
++        }
++        self.dtm.execute_no_replay()?;
++        let mut results = results.into_iter();
++        for group in data.chunks_exact_mut(words) {
++            for value in group {
++                let result = self.dtm.read_deferred_result(results.next().unwrap())?;
++                *value = V::from_register_value(result.into_u32());
++            }
++            self.checked_progbuf_status(results.next().unwrap())?;
++        }
++        Ok(())
++    }
++
++    fn write_checked_progbuf_batch<V: RiscvValue32>(
++        &mut self,
++        data: &[V],
++        words: usize,
++        pacing: [u16; 2],
++    ) -> Result<(), RiscvError> {
++        let values: Vec<_> = data.iter().map(|value| (*value).into()).collect();
++        let statuses = self
++            .dtm
++            .schedule_checked_progbuf_writes(&values, words, pacing)?;
++        if statuses.len() != data.len() / words {
++            return Err(
++                DebugProbeError::Other("missing Program Buffer write responses".into()).into(),
++            );
++        }
++        self.dtm.execute_no_replay()?;
++        for status in statuses {
++            self.checked_progbuf_status(status)?;
++        }
++        Ok(())
++    }
++
+     fn read_multiple_autoexec<V: RiscvValue32>(
+         &mut self,
+         address: u64,
+@@ -2119,12 +2204,24 @@
+         //     which advances the pipeline by one position.
+         //   Teardown: read DATA0 -> data[N-2], read S1 -> data[N-1]
+         let loop_count = data_len.saturating_sub(2);
+-        let chunk_size: usize = 128;
++        let pacing = self.dtm.checked_progbuf_pacing();
++        let chunk_size = if pacing.is_some() {
++            64
++        } else if self.dtm.progbuf_check_each() {
++            1
++        } else {
++            128
++        };
+         let mut out_idx = 0;
+ 
+         while out_idx < loop_count {
+             let batch_end = core::cmp::min(out_idx + chunk_size, loop_count);
+             let batch_len = batch_end - out_idx;
++            if let Some(pacing) = pacing {
++                self.read_checked_progbuf_batch(&mut data[out_idx..batch_end], 1, pacing)?;
++                out_idx = batch_end;
++                continue;
++            }
+ 
+             let result_idxs = if self.dtm.supports_abstract_batching() {
+                 self.dtm.schedule_read_repeated_wide(
+@@ -2191,7 +2288,11 @@
+         }
+ 
+         // Teardown: disable autoexec, read final two values.
+-        self.write_dm_register(Abstractauto(0))?;
++        if self.dtm.progbuf_check_each() {
++            self.stop_progbuf_autoexec()?;
++        } else {
++            self.write_dm_register(Abstractauto(0))?;
++        }
+ 
+         let penult: Data0 = self.read_dm_register()?;
+         data[data_len - 2] = V::from_register_value(penult.0);
+@@ -2199,6 +2300,9 @@
+         let last_val = self.read_register_xlen(registers::S1)? as u32;
+         data[data_len - 1] = V::from_register_value(last_val);
+ 
++        if self.dtm.progbuf_check_each() {
++            self.verify_progbuf_cursor(address, data_len as u64 * V::WIDTH.byte_width() as u64)?;
++        }
+         Ok(())
+     }
+ 
+@@ -2299,12 +2403,16 @@
+     /// Number of RV32 words one Program Buffer execution can move through the
+     /// hart-visible data window, or `None` when the single-word path applies.
+     fn progbuf_multiword_words<V: RiscvValue32>(&self, count: usize) -> Option<usize> {
++        let checked = self.dtm.checked_progbuf_pacing().is_some();
++        // Amortize the data-window setup and trigger verification on bulk transfers.
++        let min_words = if checked { 128 } else { 16 };
+         if self.state.xlen_64
++            || (self.dtm.progbuf_check_each() && !checked)
+             || std::mem::size_of::<V>() != 4
+-            || count < 16
++            || count < min_words
+             || !self.state.dataaccess
+             || !self.state.supports_autoexec
+-            || !self.state.memory_access_config.progbuf_multiword()
++            || (!checked && !self.state.memory_access_config.progbuf_multiword())
+         {
+             return None;
+         }
+@@ -2340,6 +2448,23 @@
+             return None;
+         }
+         Some(address)
++    }
++
++    /// Verify that the hart supports the desired data-register autoexec bit
++    /// before the checked path touches any target memory.
++    fn progbuf_data_trigger_supported(&mut self, words: usize) -> Result<bool, RiscvError> {
++        let autoexec: Abstractauto = self.read_dm_register()?;
++        if autoexec.0 != 0 {
++            return Err(
++                DebugProbeError::Other("Program Buffer autoexec already armed".into()).into(),
++            );
++        }
++        let mut trigger = Abstractauto(0);
++        trigger.set_autoexecdata(1 << (words - 1));
++        self.write_dm_register(trigger)?;
++        let active = self.read_dm_register::<Abstractauto>();
++        self.stop_progbuf_autoexec()?;
++        Ok(active?.0 == trigger.0)
+     }
+ 
+     /// Execute the Program Buffer once without transferring a register. The
+@@ -2365,6 +2490,12 @@
+             return Ok(0);
+         };
+ 
++        if self.dtm.checked_progbuf_pacing().is_some()
++            && !self.progbuf_data_trigger_supported(words)?
++        {
++            return Ok(0);
++        }
++
+         let mut program = Vec::with_capacity(2 * words + 2);
+         for index in 0..words {
+             program.push(assembly::lw((4 * index) as u16, 8, 2, 9));
+@@ -2429,9 +2560,24 @@
+         autoexec: Abstractauto,
+     ) -> Result<usize, RiscvError> {
+         let groups = data.len() / words;
++        let pacing = self.dtm.checked_progbuf_pacing();
++        let max_groups = if pacing.is_some() {
++            CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS / (words + 1)
++        } else {
++            128 / words
++        };
+         let mut first = 0;
+         while first + 1 < groups {
+-            let count = (groups - first - 1).min(128 / words);
++            let count = (groups - first - 1).min(max_groups);
++            if let Some(pacing) = pacing {
++                self.read_checked_progbuf_batch(
++                    &mut data[first * words..(first + count) * words],
++                    words,
++                    pacing,
++                )?;
++                first += count;
++                continue;
++            }
+             let mut requests = Vec::with_capacity(count * words);
+             for _ in 0..count {
+                 for reg in 0..words {
+@@ -2473,11 +2619,18 @@
+             }
+         }
+         // Drain the final group without triggering an out-of-range read.
+-        self.write_dm_register(Abstractauto(0))?;
++        if pacing.is_some() {
++            self.stop_progbuf_autoexec()?;
++        } else {
++            self.write_dm_register(Abstractauto(0))?;
++        }
+         for index in 0..words {
+             data[first * words + index] = V::from_register_value(
+                 self.read_dm_register_untyped(Data0::ADDRESS_OFFSET + index as u64)?,
+             );
++        }
++        if pacing.is_some() {
++            self.verify_progbuf_cursor(address, (groups * words * 4) as u64)?;
+         }
+         Ok(groups * words)
+     }
+@@ -2912,11 +3065,25 @@
+         // A write of DATA0 that arrives while the debug module is busy makes a `Busy` error
+         // and it does not store the word. The status of the command therefore gets a test
+         // after each group of words, and the group that lost a word runs again.
+-        let chunk_size: usize = 128;
++        // ProbeX Raw JTAG can reach DATA0 again before autoexec completes.
++        // Separate triggers so a late or lost command cannot shift later writes.
++        let pacing = self.dtm.checked_progbuf_pacing();
++        let chunk_size = if pacing.is_some() {
++            64
++        } else if self.dtm.progbuf_check_each() {
++            1
++        } else {
++            128
++        };
+         let mut index = 1;
+ 
+         while index < data.len() {
+             let chunk_end = core::cmp::min(index + chunk_size, data.len());
++            if let Some(pacing) = pacing {
++                self.write_checked_progbuf_batch(&data[index..chunk_end], 1, pacing)?;
++                index = chunk_end;
++                continue;
++            }
+ 
+             if self.dtm.supports_abstract_batching() {
+                 let values: Vec<u32> = data[index..chunk_end]
+@@ -2979,8 +3146,14 @@
+             }
+         }
+ 
+-        self.write_dm_register(Abstractauto(0))?;
+-
++        if self.dtm.progbuf_check_each() {
++            self.stop_progbuf_autoexec()?;
++        } else {
++            self.write_dm_register(Abstractauto(0))?;
++        }
++        if self.dtm.progbuf_check_each() {
++            self.verify_progbuf_cursor(address, data.len() as u64 * width)?;
++        }
+         Ok(())
+     }
+ 
+@@ -3079,6 +3252,12 @@
+             return Ok(0);
+         };
+ 
++        if self.dtm.checked_progbuf_pacing().is_some()
++            && !self.progbuf_data_trigger_supported(words)?
++        {
++            return Ok(0);
++        }
++
+         let mut program = Vec::with_capacity(2 * words + 2);
+         for index in 0..words {
+             program.push(assembly::lw((dataaddr + 4 * index as u32) as u16, 0, 2, 9));
+@@ -3144,9 +3323,24 @@
+     ) -> Result<usize, RiscvError> {
+         let groups = data.len() / words;
+         let group_bytes = (words * 4) as u64;
++        let pacing = self.dtm.checked_progbuf_pacing();
++        let max_groups = if pacing.is_some() {
++            CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS / (words + 1)
++        } else {
++            128 / words
++        };
+         let mut first = 1;
+         while first < groups {
+-            let count = (groups - first).min(128 / words);
++            let count = (groups - first).min(max_groups);
++            if let Some(pacing) = pacing {
++                self.write_checked_progbuf_batch(
++                    &data[first * words..(first + count) * words],
++                    words,
++                    pacing,
++                )?;
++                first += count;
++                continue;
++            }
+             let mut requests = Vec::with_capacity(count * words);
+             for group in first..first + count {
+                 for reg in 0..words {
+@@ -3205,7 +3399,11 @@
+                 Err(error) => return Err(error),
+             }
+         }
+-        self.write_dm_register(Abstractauto(0))?;
++        if pacing.is_some() {
++            self.stop_progbuf_autoexec()?;
++        } else {
++            self.write_dm_register(Abstractauto(0))?;
++        }
+         let cursor = self.read_register_xlen(registers::S0)?;
+         if cursor != address + groups as u64 * group_bytes {
+             return Err(RiscvError::AbstractCommand(AbstractCommandErrorKind::Busy));
+@@ -4537,6 +4735,8 @@
+ 
+ /// Timeout for the execution of the program buffer.
+ const PROGBUF_TIMEOUT: Duration = Duration::from_millis(100);
++// Limit ProbeX Raw data-window bursts, counting the per-group status requests.
++const CHECKED_PROGBUF_DATA_WINDOW_MAX_SCANS: usize = 64;
+ 
+ memory_mapped_bitfield_register! {
+     /// Abstract command register, located at address 0x17
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -13,6 +13,7 @@
+     RiscvCommunicationInterface, RiscvDebugInterfaceState, RiscvError, RiscvInterfaceBuilder,
+ };
+ use crate::architecture::riscv::dtm::DtmAccess;
++use crate::core::memory_mapped_registers::MemoryMappedRegister;
+ use crate::probe::DebugProbeError;
+ use crate::probe::common::valid_idcode;
+ use crate::probe::jtag::chain::JtagChain;
+@@ -46,6 +47,8 @@
+     idle_floor: u8,
+     idle_extra: u8,
+     wide_abstract_idle: bool,
++    progbuf_check_each: bool,
++    progbuf_pacing: Option<[u16; 2]>,
+ }
+ 
+ impl<'f> JtagDtmBuilder<'f> {
+@@ -56,6 +59,8 @@
+             idle_floor: 0,
+             idle_extra: 0,
+             wide_abstract_idle: false,
++            progbuf_check_each: false,
++            progbuf_pacing: None,
+         }
+     }
+     pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
+@@ -70,6 +75,18 @@
+ 
+     pub(crate) fn with_wide_abstract_idle(mut self, enabled: bool) -> Self {
+         self.wide_abstract_idle = enabled;
++        self
++    }
++
++    pub(crate) fn with_checked_progbuf(mut self, clock_hz: Option<u32>) -> Self {
++        self.progbuf_check_each = clock_hz.is_some();
++        self.progbuf_pacing = clock_hz.filter(|&hz| hz != 0).and_then(|hz| {
++            // Budget 8 us for autoexec and 1 us for the following status scan.
++            let hz = u64::from(hz);
++            let command = u16::try_from((hz * 8).div_ceil(1_000_000)).ok()?;
++            let status = u16::try_from(hz.div_ceil(1_000_000)).ok()?;
++            Some([command, status])
++        });
+         self
+     }
+ }
+@@ -92,6 +109,8 @@
+         dtm.idle_floor = self.idle_floor;
+         dtm.idle_extra = self.idle_extra;
+         dtm.wide_abstract_idle = self.wide_abstract_idle;
++        dtm.progbuf_check_each = self.progbuf_check_each;
++        dtm.progbuf_pacing = self.progbuf_pacing;
+         Ok(RiscvCommunicationInterface::new(
+             Box::new(dtm),
+             &mut state.interface_state,
+@@ -130,6 +149,8 @@
+     idle_floor: u8,
+     idle_extra: u8,
+     wide_abstract_idle: bool,
++    progbuf_check_each: bool,
++    progbuf_pacing: Option<[u16; 2]>,
+ }
+ 
+ impl<'probe> JtagDtm<'probe> {
+@@ -140,6 +161,8 @@
+             idle_floor: 0,
+             idle_extra: 0,
+             wide_abstract_idle: false,
++            progbuf_check_each: false,
++            progbuf_pacing: None,
+         }
+     }
+ 
+@@ -466,6 +489,60 @@
+ 
+     fn supports_abstract_batching(&self) -> bool {
+         true
++    }
++
++    fn progbuf_check_each(&self) -> bool {
++        self.progbuf_check_each
++    }
++
++    fn checked_progbuf_pacing(&self) -> Option<[u16; 2]> {
++        let pacing = self.progbuf_pacing?;
++        let limit = if self.wide_abstract_idle {
++            u16::MAX
++        } else {
++            u16::from(u8::MAX)
++        };
++        (u32::from(self.state.idle_cycles) + u32::from(pacing[0]) <= u32::from(limit))
++            .then_some(pacing)
++    }
++
++    fn schedule_checked_progbuf_writes(
++        &mut self,
++        values: &[u32],
++        words: usize,
++        [command_idle, status_idle]: [u16; 2],
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        debug_assert!(values.len().is_multiple_of(words));
++        let mut statuses = Vec::with_capacity(values.len() / words);
++        for (group, values) in values.chunks_exact(words).enumerate() {
++            for (index, &value) in values.iter().enumerate() {
++                let handle = self.schedule_dmi_register_access_with_idle(
++                    DmiOperation::Write {
++                        address: super::super::Data0::ADDRESS_OFFSET + index as u64,
++                        value,
++                    },
++                    if index + 1 == words {
++                        command_idle
++                    } else {
++                        status_idle
++                    },
++                )?;
++                if index == 0 && group != 0 {
++                    statuses.push(handle);
++                }
++            }
++            self.schedule_dmi_register_access_with_idle(
++                DmiOperation::Read {
++                    address: super::super::Abstractcs::ADDRESS_OFFSET,
++                },
++                status_idle,
++            )?;
++        }
++        if !values.is_empty() {
++            statuses.push(self.schedule_dmi_register_access(DmiOperation::NoOp)?);
++            self.state.pipelined = true;
++        }
++        Ok(statuses)
+     }
+ 
+     fn schedule_read_sequence(
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -99,6 +99,29 @@
+     /// Whether repeated abstract-command triggers can be batched with idle clocks.
+     fn supports_abstract_batching(&self) -> bool {
+         false
++    }
++
++    /// Return true if each autoexec trigger needs a separate completion check.
++    fn progbuf_check_each(&self) -> bool {
++        false
++    }
++
++    /// Extra idle clocks after the autoexec trigger and ABSTRACTCS, respectively.
++    fn checked_progbuf_pacing(&self) -> Option<[u16; 2]> {
++        None
++    }
++
++    /// Queue one status snapshot per autoexec trigger, preserving scan order.
++    fn schedule_checked_progbuf_writes(
++        &mut self,
++        _values: &[u32],
++        _words: usize,
++        _pacing: [u16; 2],
++    ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
++        Err(DebugProbeError::CommandNotSupportedByProbe {
++            command_name: "checked Program Buffer writes",
++        }
++        .into())
+     }
+ 
+     /// Queue register reads with the indicated extra idle clocks after each request.
+diff --git a/probe-rs/src/probe/hpmprobe/mod.rs b/probe-rs/src/probe/hpmprobe/mod.rs
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -773,14 +773,16 @@
+                 // Compact JTAG scans remove host/firmware gaps. Keep eight
+                 // additional idle clocks after the DTMCS minimum; cJTAG and
+                 // legacy sequence firmware retain their existing policy.
+-                let compact_jtag =
+-                    self.physical_transport == HpmProbeTransport::Jtag && self.jtag_dr41_batch;
++                let four_wire = self.physical_transport == HpmProbeTransport::Jtag;
++                let compact_jtag = four_wire && self.jtag_dr41_batch;
+                 let idle_extra = if compact_jtag { 8 } else { 0 };
++                let progbuf_clock = four_wire.then_some(self.clock_hz);
+                 Ok(Box::new(
+                     JtagDtmBuilder::new(self)
+                         .with_idle_floor(idle_floor)
+                         .with_idle_extra(idle_extra)
+-                        .with_wide_abstract_idle(compact_jtag),
++                        .with_wide_abstract_idle(compact_jtag)
++                        .with_checked_progbuf(progbuf_clock),
+                 ))
+             }
+         }

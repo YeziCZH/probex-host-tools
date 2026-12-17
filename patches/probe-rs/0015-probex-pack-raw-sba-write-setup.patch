@@ -1,0 +1,286 @@
+Subject: [PATCH] probe-rs: fold packed raw SBA write setup into the DMI batch
+
+Combine the packed SBA setup and data while retaining the final status
+exchange. Recover from BUSY by cursor only when setup was acknowledged.
+
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -2876,13 +2876,15 @@
+         sbcs.set_sbbusyerror(true);
+         sbcs.set_sbaccess(V::WIDTH as u32);
+         sbcs.set_sbautoincrement(true);
+-        self.schedule_write_dm_register(sbcs)?;
+-        if self.state.xlen_64 {
+-            self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+-        }
+-        self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+-        // Confirm the initial address before relying on the SBA cursor.
+-        self.dtm.execute()?;
++        let packed = self.dtm.supports_sba_write_setup_in_batch();
++        self.dtm.schedule_sba_batch_guard()?;
++        self.schedule_sba_write_setup(sbcs, address)?;
++        let mut setup_scans = if packed {
++            3 + usize::from(self.state.xlen_64)
++        } else {
++            self.dtm.execute()?;
++            0
++        };
+ 
+         let width = V::WIDTH.byte_width() as u64;
+         let mut written = 0;
+@@ -2892,11 +2894,22 @@
+                     self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+                 }
+ 
+-                let retry = match self.dtm.execute_no_replay() {
+-                    Ok(()) => false,
++                let retry = match self.dtm.execute_sba_write_batch(setup_scans) {
++                    Ok(true) => false,
++                    Ok(false) => {
++                        // Setup did not complete and no data write was accepted.
++                        // Confirm setup separately before trusting SBADDRESS.
++                        let status = self.read_dm_register::<Sbcs>()?;
++                        self.wait_for_sysbus_idle(status, start)?;
++                        self.schedule_sba_write_setup(sbcs, address)?;
++                        self.dtm.execute()?;
++                        setup_scans = 0;
++                        continue;
++                    }
+                     Err(RiscvError::DtmOperationInProcess) => true,
+                     Err(error) => return Err(error),
+                 };
++                setup_scans = 0;
+                 let status = self.read_dm_register::<Sbcs>()?;
+                 let status = self.wait_for_sysbus_idle(status, start)?;
+                 if status.sberror() != 0 || (!retry && status.sbbusyerror()) {
+@@ -2937,6 +2950,15 @@
+         finish().map_err(|error| RiscvError::SystemBusWriteIncomplete(Box::new(error)))
+     }
+ 
++    fn schedule_sba_write_setup(&mut self, sbcs: Sbcs, address: u64) -> Result<(), RiscvError> {
++        self.schedule_write_dm_register(sbcs)?;
++        if self.state.xlen_64 {
++            self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
++        }
++        self.schedule_write_dm_register(Sbaddress0(address as u32))?;
++        Ok(())
++    }
++
+     /// Wait until `sbbusy` is clear, so that a system bus access can start again.
+     ///
+     /// Fails if the access that started at `start` takes longer than `RISCV_TIMEOUT`.
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -49,7 +49,7 @@
+     wide_abstract_idle: bool,
+     progbuf_check_each: bool,
+     progbuf_pacing: Option<[u16; 2]>,
+-    progbuf_packed_clocks: Option<usize>,
++    packed_cycle_limit: Option<usize>,
+ }
+ 
+ impl<'f> JtagDtmBuilder<'f> {
+@@ -62,7 +62,7 @@
+             wide_abstract_idle: false,
+             progbuf_check_each: false,
+             progbuf_pacing: None,
+-            progbuf_packed_clocks: None,
++            packed_cycle_limit: None,
+         }
+     }
+     pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
+@@ -85,7 +85,7 @@
+         clock_hz: Option<u32>,
+         packed_clocks: Option<usize>,
+     ) -> Self {
+-        self.progbuf_packed_clocks = packed_clocks;
++        self.packed_cycle_limit = packed_clocks;
+         self.progbuf_check_each = clock_hz.is_some();
+         self.progbuf_pacing = clock_hz.filter(|&hz| hz != 0).and_then(|hz| {
+             // Budget 8 us for autoexec and 1 us for the following status scan.
+@@ -118,7 +118,7 @@
+         dtm.wide_abstract_idle = self.wide_abstract_idle;
+         dtm.progbuf_check_each = self.progbuf_check_each;
+         dtm.progbuf_pacing = self.progbuf_pacing;
+-        dtm.progbuf_packed_clocks = self.progbuf_packed_clocks;
++        dtm.packed_cycle_limit = self.packed_cycle_limit;
+         Ok(RiscvCommunicationInterface::new(
+             Box::new(dtm),
+             &mut state.interface_state,
+@@ -159,7 +159,7 @@
+     wide_abstract_idle: bool,
+     progbuf_check_each: bool,
+     progbuf_pacing: Option<[u16; 2]>,
+-    progbuf_packed_clocks: Option<usize>,
++    packed_cycle_limit: Option<usize>,
+ }
+ 
+ impl<'probe> JtagDtm<'probe> {
+@@ -172,7 +172,7 @@
+             wide_abstract_idle: false,
+             progbuf_check_each: false,
+             progbuf_pacing: None,
+-            progbuf_packed_clocks: None,
++            packed_cycle_limit: None,
+         }
+     }
+ 
+@@ -264,6 +264,15 @@
+     }
+ 
+     fn execute_with_timeout(&mut self, timeout: Duration) -> Result<(), RiscvError> {
++        self.execute_with_timeout_after_setup(timeout, 0)
++            .map(|_| ())
++    }
++
++    fn execute_with_timeout_after_setup(
++        &mut self,
++        timeout: Duration,
++        setup_scans: usize,
++    ) -> Result<bool, RiscvError> {
+         if !self.state.queued_commands.is_empty() && !self.state.last_is_nop {
+             // The last request's status arrives on the next scan.
+             self.schedule_dmi_register_access(DmiOperation::NoOp)?;
+@@ -281,7 +290,7 @@
+                     drop(checks);
+                     drop(cmds);
+                     self.state.jtag_results.merge_missing_from(r);
+-                    return Ok(());
++                    return Ok(true);
+                 }
+                 Err(e) => {
+                     match e.error {
+@@ -294,6 +303,11 @@
+                                         self.state.idle_cycles.saturating_add(1);
+ 
+                                     if pipelined {
++                                        // Capture N acknowledges request N-1. Sticky DMI
++                                        // BUSY blocks requests behind a failed setup.
++                                        if setup_scans != 0 && e.results.len() <= setup_scans {
++                                            return Ok(false);
++                                        }
+                                         // The target may have already consumed part of a
+                                         // side-effecting stream; let its caller recover progress.
+                                         return Err(RiscvError::DtmOperationInProcess);
+@@ -348,7 +362,7 @@
+             }
+         }
+ 
+-        Ok(())
++        Ok(true)
+     }
+ }
+ 
+@@ -441,6 +455,22 @@
+         self.execute()
+     }
+ 
++    fn supports_sba_write_setup_in_batch(&self) -> bool {
++        self.packed_cycle_limit.is_some()
++    }
++
++    fn schedule_sba_batch_guard(&mut self) -> Result<(), RiscvError> {
++        if self.packed_cycle_limit.is_some() {
++            self.schedule_dmi_register_access(DmiOperation::NoOp)?;
++        }
++        Ok(())
++    }
++
++    fn execute_sba_write_batch(&mut self, setup_scans: usize) -> Result<bool, RiscvError> {
++        self.state.pipelined = true;
++        self.execute_with_timeout_after_setup(JTAG_COMMAND_TIMEOUT, setup_scans)
++    }
++
+     fn schedule_write(
+         &mut self,
+         address: u64,
+@@ -517,7 +547,7 @@
+     }
+ 
+     fn checked_progbuf_batch_groups(&self, words: usize, [command, status]: [u16; 2]) -> usize {
+-        let Some(limit) = self.progbuf_packed_clocks else {
++        let Some(limit) = self.packed_cycle_limit else {
+             return 64 / (words + 1);
+         };
+         // A DMI scan shifts 34 data/op bits plus the DMI address, with five
+@@ -533,7 +563,7 @@
+         requests: &[(u64, u16)],
+         status_idle: u16,
+     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+-        if self.progbuf_packed_clocks.is_some() {
++        if self.packed_cycle_limit.is_some() {
+             // Allow the selected DMI IR and the TAP to settle before a new
+             // checked stream starts consuming DATA registers.
+             self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
+@@ -548,7 +578,7 @@
+         [command_idle, status_idle]: [u16; 2],
+     ) -> Result<Vec<Handle<CommandResult>>, RiscvError> {
+         debug_assert!(values.len().is_multiple_of(words));
+-        if words > 1 && self.progbuf_packed_clocks.is_some() {
++        if words > 1 && self.packed_cycle_limit.is_some() {
+             self.schedule_dmi_register_access_with_idle(DmiOperation::NoOp, status_idle)?;
+         }
+         let mut statuses = Vec::with_capacity(values.len() / words);
+@@ -1623,6 +1653,34 @@
+     }
+ 
+     #[test]
++    fn packed_sba_write_distinguishes_setup_busy_from_data_busy() {
++        for busy_on_write in [1, 2, 3] {
++            let mut probe = DmiProbe::new(usize::MAX);
++            probe.busy_on_write = busy_on_write;
++            let mut state = DtmState {
++                abits: 7,
++                ..Default::default()
++            };
++            let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++            dtm.packed_cycle_limit = Some(32000);
++            dtm.schedule_sba_batch_guard().unwrap();
++            dtm.schedule_write(0x38, 0x50000).unwrap();
++            dtm.schedule_write(0x39, 0x20000).unwrap();
++            dtm.schedule_write(0x3c, 11).unwrap();
++            dtm.schedule_write(0x3c, 22).unwrap();
++            let _status = dtm.schedule_read(0x38).unwrap();
++            let outcome = dtm.execute_sba_write_batch(3);
++            if busy_on_write <= 2 {
++                assert!(!outcome.unwrap());
++                assert!(probe.sba_committed.is_empty());
++            } else {
++                assert!(matches!(outcome, Err(RiscvError::DtmOperationInProcess)));
++                assert_eq!(probe.sba_committed, [(0x20000, 11)]);
++            }
++        }
++    }
++
++    #[test]
+     fn dmi_busy_retries_the_write_whose_response_was_busy() {
+         let mut probe = DmiProbe::new(usize::MAX);
+         probe.busy_on_write = 1;
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -42,6 +42,22 @@
+         self.execute()
+     }
+ 
++    /// Whether a write batch can distinguish BUSY in its setup prefix.
++    fn supports_sba_write_setup_in_batch(&self) -> bool {
++        false
++    }
++
++    /// Add a harmless first scan before starting a packed SBA stream.
++    fn schedule_sba_batch_guard(&mut self) -> Result<(), RiscvError> {
++        Ok(())
++    }
++
++    /// Execute a write batch once. Return false if DMI BUSY prevented
++    /// completion of the setup prefix, before any SBA data write.
++    fn execute_sba_write_batch(&mut self, _setup_scans: usize) -> Result<bool, RiscvError> {
++        self.execute_no_replay().map(|()| true)
++    }
++
+     /// Schedule a write to an address on the `dmi` bus.
+     ///
+     /// Returns None if the underlying transport protocol does

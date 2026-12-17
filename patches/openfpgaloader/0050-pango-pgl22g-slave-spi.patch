@@ -1,0 +1,150 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -253,6 +253,8 @@
+ 	JTAG_BOARD("spartanEdgeAccelBoard", "",               "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec45",          "xc6slx45tfgg484",      "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec150",         "xc6slx150tfgg484",     "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	SPI_BOARD("pgl22g_mbg324_sspi", "pango", "pgl22g", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("slg47910", "renesas", "slg47910", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("sp701",           "xc7s100fgga676",       "digilent_ft4232", SPI_FLASH, 0, 0, CABLE_DEFAULT),
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget };
++	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget, Pgl22g };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);
+@@ -21,6 +21,7 @@
+ 	void configureIce40(const uint8_t *data, uint32_t length);
+ 	void configureGateMate(const uint8_t *data, uint32_t length);
+ 	void configureEfinix(const uint8_t *data, uint32_t length);
++	void configurePgl22g(const uint8_t *data, uint32_t length);
+ 	void configureSlg47910(const uint8_t *data, uint32_t length);
+ 	void configureLatticeTarget(uint32_t idcode, const uint8_t *data, uint32_t length);
+ 
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -229,6 +229,54 @@
+ 	if (command(spi, {config_io}, 3)[2] != 1)
+ 		throw std::runtime_error("ProbeX: Efinix CDONE stayed low after 104 clocks");
+ 	command(spi, {shift_bytes, end, 0, 0, 0}, 2);
++}
++
++void ProbeXSpi::configurePgl22g(const uint8_t *data, uint32_t length)
++{
++	using namespace std::chrono_literals;
++	const auto idle = [&] {
++		// UG020005 Figure 2-33 requires at least one clock with CS high.
++		command(spi, {shift_bytes, unselected, 0, 0, 0, 0xff}, 2);
++	};
++
++	// Strap MODE[2:0] to 101. The auxiliary input combines INIT_FLAG_N and CFG_DONE.
++	command(spi, {config_io, 0}, 3);
++	std::this_thread::sleep_for(1ms);
++	if (command(spi, {config_io}, 3)[2] != 0)
++		throw std::runtime_error("ProbeX: PGL22G configuration status stayed high in reset");
++	command(spi, {config_io, 1}, 3);
++	std::this_thread::sleep_for(100ms);
++
++	// RDID: 8 opcode clocks, 24 dummy clocks and 32 reply clocks.
++	const uint8_t rdid = 0xa1;
++	std::array<uint8_t, 7> response{};
++	transfer(&rdid, nullptr, response.data(), response.size());
++	uint32_t id = 0;
++	for (auto value = response.begin() + 3; value != response.end(); ++value)
++		id = (id << 8) | *value;
++	if ((id & 0x0fffffffU) != 0x00303899U)
++		throw std::runtime_error("ProbeX: PGL22G Slave SPI IDCODE mismatch");
++
++	idle();
++	const uint8_t wren = 0x51;
++	transfer(&wren, nullptr, nullptr, 0);
++	idle();
++
++	// PROGRAM: retain CS across the header and all pipelined DMA transfers.
++	const std::array<uint8_t, 4> program{0x50, 0xff, 0xff, 0xff};
++	command(spi, {shift_bytes, begin, 0, 0, 0}, 2);
++	transfer(nullptr, program.data(), nullptr, program.size(), true);
++	transfer(nullptr, data, nullptr, length, true);
++	command(spi, {shift_bytes, end, 0, 0, 0}, 2);
++	idle();
++
++	const auto deadline = std::chrono::steady_clock::now() + 500ms;
++	do {
++		if (command(spi, {config_io}, 3)[2] == 1)
++			return;
++		std::this_thread::sleep_for(1ms);
++	} while (std::chrono::steady_clock::now() < deadline);
++	throw std::runtime_error("ProbeX: PGL22G INIT/DONE did not report success");
+ }
+ 
+ void ProbeXSpi::configureSlg47910(const uint8_t *data, uint32_t length)
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -933,6 +933,56 @@
+ 				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::LatticeTarget);
+ 				spi.configureLatticeTarget(idcode, bit.getData(), bit.getLength() / 8U);
+ 				printSuccess("Lattice Target SPI configuration complete (DONE high)");
++				return EXIT_SUCCESS;
++			} catch (const std::exception &error) {
++				printError(error.what());
++				return EXIT_FAILURE;
++			}
++		}
++		if (args.board == "pgl22g_mbg324_sspi") {
++			try {
++				if (args.prg_type != Device::WR_SRAM || extension != "sbit" ||
++				    args.detect || args.detect_flash || args.pin_config || args.offset ||
++				    args.enable_quad || args.disable_quad || args.unprotect_flash ||
++				    args.protect_flash || args.bulk_erase_flash || args.freq > 1000000U)
++					throw std::runtime_error("ProbeX: PGL22G Slave SPI requires .sbit SRAM configuration at up to 1 MHz");
++
++				RawParser bit(args.bit_file, false);
++				constexpr unsigned payload_start = 0x664;
++				if (bit.parse() != EXIT_SUCCESS || bit.getLength() / 8 < payload_start + 1024)
++					throw std::runtime_error("ProbeX: invalid or truncated PGL22G .sbit");
++				const uint8_t *data = bit.getData();
++				const auto word = [](const uint8_t *p) {
++					return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
++						(uint32_t(p[2]) << 8) | p[3];
++				};
++				const unsigned length = bit.getLength() / 8 - payload_start;
++				const std::string header(reinterpret_cast<const char *>(data), 256);
++				if (word(data + payload_start - 4) != length || length % 4 ||
++				    header.find("Logos-PGL22G-") == std::string::npos ||
++				    header.find(std::string("-MBG324\0", 8)) == std::string::npos ||
++				    word(data + payload_start) != 0xffffffffU)
++					throw std::runtime_error("ProbeX: expected a PGL22G-MBG324 PDS .sbit");
++				data += payload_start;
++				bool have_sync = false, have_id = false, have_control = false;
++				for (unsigned i = 0; i < 1020 && !have_control; i += 4) {
++					const uint32_t packet = word(data + i);
++					if (packet == 0x01332d94U)
++						have_sync = true;
++					if (have_sync && packet == 0xa8400001U) {
++						have_id = (word(data + i + 4) & 0x0fffffffU) == 0x00303899U;
++						i += 4;
++					} else if (have_id && packet == 0xa8c00001U) {
++						if (word(data + i + 4) & 0x10U)
++							throw std::runtime_error("ProbeX: export .sbit without Persist Slave SPI Pin");
++						have_control = true;
++					}
++				}
++				if (!have_control)
++					throw std::runtime_error("ProbeX: missing PGL22G sync, IDR, or CTRL0R");
++				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::Pgl22g);
++				spi.configurePgl22g(data, length);
++				printSuccess("PGL22G Slave SPI configuration complete (INIT and DONE high)");
+ 				return EXIT_SUCCESS;
+ 			} catch (const std::exception &error) {
+ 				printError(error.what());

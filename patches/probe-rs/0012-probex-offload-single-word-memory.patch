@@ -1,0 +1,85 @@
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -3621,7 +3621,8 @@
+         let Some(end) = address.checked_add(length.saturating_sub(1) as u64) else {
+             return false;
+         };
+-        count > 1
++        count != 0
++            && (count > 1 || size == std::mem::size_of::<u32>())
+             && self.dtm.supports_memory_access(progbuf)
+             && address.is_multiple_of(size as u64)
+             && (self.state.xlen_64 || end <= u32::MAX as u64)
+@@ -3678,19 +3679,30 @@
+         if !self.state.xlen_64 {
+             valid_32bit_address(address)?;
+         }
+-        let result = match self.state.memory_access_method(V::WIDTH, address) {
++        let method = self.state.memory_access_method(V::WIDTH, address);
++        if method == MemoryAccessMethod::SystemBus {
++            self.writeback_caches(address..address + V::WIDTH.byte_width() as u64)?;
++        }
++
++        let mut word = V::from_register_value(0);
++        if method != MemoryAccessMethod::AbstractCommand
++            && let Some(result) = self.try_read_multiple_block(
++                address,
++                std::slice::from_mut(&mut word),
++                method == MemoryAccessMethod::ProgramBuffer,
++            )
++        {
++            result?;
++            return Ok(word);
++        }
++
++        Ok(match method {
+             MemoryAccessMethod::ProgramBuffer => self.perform_memory_read_progbuf(address)?,
+-            MemoryAccessMethod::SystemBus => {
+-                self.writeback_caches(address..address + V::WIDTH.byte_width() as u64)?;
+-
+-                self.perform_memory_read_sysbus(address)?
+-            }
++            MemoryAccessMethod::SystemBus => self.perform_memory_read_sysbus(address)?,
+             MemoryAccessMethod::AbstractCommand => {
+                 self.perform_memory_read_abstract_cmd(address, false)?
+             }
+-        };
+-
+-        Ok(result)
++        })
+     }
+ 
+     fn read_multiple<V: RiscvValue32>(
+@@ -3739,19 +3751,28 @@
+         if !self.state.xlen_64 {
+             valid_32bit_address(address)?;
+         }
++        let word = std::slice::from_ref(&data);
+         match self.state.memory_access_method(V::WIDTH, address) {
+             MemoryAccessMethod::ProgramBuffer => {
+-                self.perform_memory_write_progbuf(address, data)?
++                if let Some(result) = self.try_write_multiple_block(address, word, true) {
++                    result?;
++                } else {
++                    self.perform_memory_write_progbuf(address, data)?;
++                }
+             }
+             MemoryAccessMethod::SystemBus => {
+                 let range = address..address + V::WIDTH.byte_width() as u64;
+ 
+                 self.writeback_caches(range.clone())?;
+-                self.perform_memory_write_sysbus(address, &[data])?;
++                if let Some(result) = self.try_write_multiple_block(address, word, false) {
++                    result?;
++                } else {
++                    self.perform_memory_write_sysbus(address, word)?;
++                }
+                 self.invalidate_caches(range)?;
+             }
+             MemoryAccessMethod::AbstractCommand => {
+-                self.perform_memory_write_abstract_cmd(address, &[data], false)?
++                self.perform_memory_write_abstract_cmd(address, word, false)?
+             }
+         };
+ 

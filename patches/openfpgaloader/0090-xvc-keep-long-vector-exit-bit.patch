@@ -1,0 +1,27 @@
+Subject: [PATCH] xvc: preserve the last bit index of long vectors
+
+An XVC vector can carry more than 65536 bits. Narrowing the final index
+asserts TMS early and leaves Shift-DR before sending the full bitstream.
+Keep both offsets at the width of the negotiated vector length.
+
+diff --git a/src/xvc_client.cpp b/src/xvc_client.cpp
+--- a/src/xvc_client.cpp
++++ b/src/xvc_client.cpp
+@@ -169,7 +169,7 @@
+ 	for (uint32_t rest = 0; rest < len; rest += xfer_len) {
+ 		if ((xfer_len + rest) > len)  // len < buffer size
+ 			xfer_len = len - rest;  // reduce xfer len
+-		uint16_t tt = (xfer_len + 7) >> 3;  // convert to Byte
++		const uint32_t tt = (xfer_len + 7) >> 3;  // convert to Byte
+ 		memset(_tms, tms, tt);  // fill tms buffer
+ 		if (tx_ptr)
+ 			memcpy(_tditdo, tx_ptr, tt);
+@@ -179,7 +179,7 @@
+ 		_num_bits = xfer_len;  // set buffer size in bit
+ 		if (end && xfer_len + rest == len) {  // last sequence: set tms 1
+ 			_last_tms = 1;
+-			uint16_t idx = _num_bits - 1;
++			const uint32_t idx = _num_bits - 1;
+ 			_tms[(idx >> 3)] |= (1 << (idx & 0x07));
+ 		}
+ 		if(!ll_write((rx) ? rx_ptr : NULL))  // write

@@ -1,0 +1,100 @@
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -5,6 +5,7 @@
+ #endif
+ 
+ #include <limits.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <jtag/adapter.h>
+ #include <jtag/interface.h>
+@@ -28,6 +29,10 @@
+ #define HPM_RAW_LEGACY_BITS 2048
+ #define HPM_RAW_BITS 3584
+ #define HPM_RAW_SAMPLES HPM_RAW_LEGACY_BITS
++#define HPM_JTAG_INFO_BYTES 10U
++#define HPM_SEQUENCE_CLOCK_BITMAP_BYTES 16U
++#define HPM_SEQUENCE_CLOCK_MAX_MHZ 100U
++#define HPM_JTAG_CAP_SEQUENCE_FREQUENCIES (1U << 4)
+ 
+ static struct libusb_device_handle *device;
+ static unsigned int packet_size;
+@@ -853,6 +858,45 @@
+ 	*khz = actual_khz;
+ 	return ERROR_OK;
+ }
++static void hpm_log_sequence_clocks(const char *transport, const uint8_t *bitmap)
++{
++	/* Each setting can take up to five characters, including its separator. */
++	char rates[sizeof("<1") + HPM_SEQUENCE_CLOCK_MAX_MHZ * 5U] = "";
++	size_t used = 0;
++	if (buf_get_u32(bitmap, 0, 1)) {
++		memcpy(rates, "<1", sizeof("<1"));
++		used = sizeof("<1") - 1;
++	}
++	for (unsigned int mhz = 1; mhz <= HPM_SEQUENCE_CLOCK_MAX_MHZ; mhz++) {
++		if (!buf_get_u32(bitmap, mhz, 1))
++			continue;
++		int length = snprintf(rates + used, sizeof(rates) - used,
++				"%s%u", used ? ", " : "", mhz);
++		if (length < 0 || (size_t)length >= sizeof(rates) - used)
++			return;
++		used += length;
++	}
++	if (used)
++		LOG_INFO("hpm_probex: supported %s sequence clocks (MHz) %s", transport, rates);
++	else
++		LOG_INFO("hpm_probex: %s sequence clocks unavailable", transport);
++}
++
++static void hpm_query_sequence_clocks(const uint8_t *legacy_info)
++{
++	const uint8_t request[] = { 1, 1 };
++	uint8_t info[HPM_JTAG_INFO_BYTES + 2U * HPM_SEQUENCE_CLOCK_BITMAP_BYTES];
++	unsigned int size = sizeof(info);
++	if (hpm_probex_exchange(2, request, sizeof(request), info, &size) != ERROR_OK ||
++			size != sizeof(info) || memcmp(info, legacy_info, HPM_JTAG_INFO_BYTES) != 0) {
++		LOG_WARNING("hpm_probex: could not read the advertised sequence clock settings");
++		return;
++	}
++	hpm_log_sequence_clocks("JTAG", info + HPM_JTAG_INFO_BYTES);
++	hpm_log_sequence_clocks("cJTAG TCKC",
++			info + HPM_JTAG_INFO_BYTES + HPM_SEQUENCE_CLOCK_BITMAP_BYTES);
++}
++
+ static int hpm_init(void)
+ {
+ 	bitbang_interface = raw_mode ? &hpm_raw_bitbang : NULL;
+@@ -912,7 +956,7 @@
+ 		bool raw_cjtag_supported = false;
+ 		n = sizeof(info);
+ 		if (hpm_probex_exchange(2, &req, 1, info, &n) == ERROR_OK &&
+-				n >= 10 && info[2] == 1) {
++				n >= HPM_JTAG_INFO_BYTES && info[2] == 1) {
+ 			unsigned int max_cycles = buf_get_u32(info + 4, 0, 16);
+ 			uint32_t features = buf_get_u32(info + 6, 0, 32);
+ 			raw_cjtag_supported = features & (1U << 3);
+@@ -921,6 +965,8 @@
+ 				sequence_max_clocks = MIN(max_cycles, HPM_SEQUENCE_CLOCKS);
+ 			}
+ 			raw_sequence_supported = features & (1U << 2);
++			if (features & HPM_JTAG_CAP_SEQUENCE_FREQUENCIES)
++				hpm_query_sequence_clocks(info);
+ 		}
+ 		if (transport_type == 2 && !raw_cjtag_supported) {
+ 			LOG_ERROR("hpm_probex: firmware does not support raw cJTAG cycles");
+diff --git a/doc/openocd.texi b/doc/openocd.texi
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2672,7 +2672,9 @@
+ logical scans to two-wire OScan1 transfers when the firmware advertises raw
+ cJTAG support. OpenOCD uses DAPLink-style JTAG sequences when the firmware
+ advertises them, and falls back to the older packed-cycle
+-command otherwise. Raw mode buffers readback for scans queued together, so
++command otherwise. During raw-mode initialization, OpenOCD prints the supported
++JTAG and cJTAG (TCKC) sequence clock settings when the firmware advertises the
++frequency query. Raw mode buffers readback for scans queued together, so
+ several scans can share a USB exchange. For SBA v1 memory reads, this adapter
+ also advertises queued DMI readback, allowing OpenOCD to batch up to 32 data
+ words per JTAG queue when @command{hpm_probex dmi_batch on} is selected and

@@ -1,0 +1,247 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -250,6 +250,8 @@
+ 	JTAG_BOARD("spartanEdgeAccelBoard", "",               "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec45",          "xc6slx45tfgg484",      "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec150",         "xc6slx150tfgg484",     "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	SPI_BOARD("slg47910", "renesas", "slg47910", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("sp701",           "xc7s100fgga676",       "digilent_ft4232", SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("stlv7325",        "xc7k325tffg676",       "ft4232",       SPI_FLASH, 0, 0, CABLE_MHZ(3)),
+ 	JTAG_BOARD("tangconsole",     "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_DEFAULT),
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -835,6 +835,26 @@
+ 			}
+ 		}
+ #endif
++		if (args.board == "slg47910") {
++			try {
++				const auto type = args.file_type.empty() ?
++					args.bit_file.substr(args.bit_file.find_last_of('.') + 1) : args.file_type;
++				if (args.prg_type != Device::WR_SRAM || type != "bin" ||
++				    args.pin_config || args.detect || args.detect_flash || args.enable_quad || args.disable_quad)
++					throw std::runtime_error("ProbeX: SLG47910 requires --write-sram with the MCU .bin image");
++				RawParser bit(args.bit_file, false);
++				if (bit.parse() != EXIT_SUCCESS || bit.getLength() == 0)
++					throw std::runtime_error("ProbeX: invalid or empty SLG47910 MCU bitstream");
++				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num,
++					      ProbeXSpi::Use::Slg47910);
++				spi.configureSlg47910(bit.getData(), bit.getLength() / 8);
++				printSuccess("SLG47910 configuration complete (CONFIG high)");
++				return EXIT_SUCCESS;
++			} catch (const std::exception &e) {
++				printError(e.what());
++				return EXIT_FAILURE;
++			}
++		}
+ 		const char *efinix_part = nullptr;
+ #ifdef ENABLE_EFINIX_SUPPORT
+ 		if (args.board == "xyloni_spi")
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -45,7 +45,7 @@
+ 	const unsigned min_hz = probexLoad32(&caps[6]);
+ 	const unsigned max_hz = probexLoad32(&caps[10]);
+ 	const bool ice40 = use == Use::Ice40;
+-	const uint8_t mode = use == Use::Nor || use == Use::GateMate ? 0 : 3;
++	const uint8_t mode = ice40 || use == Use::EfinixT8 || use == Use::EfinixTi60 ? 3 : 0;
+ 	if (use != Use::Nor && !(caps[4] & 0x08))
+ 		throw std::runtime_error("ProbeX: SPI configuration GPIO is unavailable");
+ 	if (request_limit <= transfer_header || caps[2] == 0 || !(caps[3] & (1U << mode)) ||
+@@ -61,6 +61,8 @@
+ 		throw std::runtime_error("ProbeX: iCE40 configuration requires 1 to 25 MHz");
+ 	if (use == Use::EfinixT8 && hz > 25000000U)
+ 		throw std::runtime_error("ProbeX: Trion T8 SPI Passive x1 supports up to 25 MHz");
++	if (use == Use::Slg47910 && hz > 16000000U)
++		throw std::runtime_error("ProbeX: SLG47910 SPI Target configuration supports up to 16 MHz");
+ 	if (hz < min_hz)
+ 		throw std::runtime_error("ProbeX: requested SPI clock below the supported minimum");
+ 	const auto opened = command(spi, {open_config, uint8_t(hz), uint8_t(hz >> 8),
+@@ -223,9 +225,42 @@
+ 	command(spi, {shift_bytes, end, 0, 0, 0}, 2);
+ }
+ 
++void ProbeXSpi::configureSlg47910(const uint8_t *data, uint32_t length)
++{
++	using namespace std::chrono_literals;
++
++	// R19US0005EU0251 Figure 26. nSLEEP stays high on the board.
++	command(spi, {config_io, 0}, 3);
++	command(spi, {shift_bytes, begin, 0, 0, 0}, 2);
++	std::this_thread::sleep_for(500us);
++	command(spi, {config_io, 1}, 3);
++	std::this_thread::sleep_for(3ms);
++	if (command(spi, {config_io}, 3)[2] != 0)
++		throw std::runtime_error("ProbeX: SLG47910 CONFIG stayed high before download");
++
++	command(spi, {shift_bytes, end, 0, 0, 0}, 2);
++	std::this_thread::sleep_for(3us);
++	command(spi, {shift_bytes, begin, 0, 0, 0}, 2);
++	transfer(nullptr, data, nullptr, length, true);
++
++	const auto deadline = std::chrono::steady_clock::now() + 100ms;
++	do {
++		if (command(spi, {config_io}, 3)[2] == 1) {
++			// Firmware raises CS and releases the bus in the same command.
++			command(spi, {close_spi}, 2);
++			_open = false;
++			return;
++		}
++		std::this_thread::sleep_for(500us);
++	} while (std::chrono::steady_clock::now() < deadline);
++	throw std::runtime_error("ProbeX: SLG47910 CONFIG stayed low after download");
++}
++
+ int ProbeXSpi::spi_put(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len)
+ {
+ 	transfer(&cmd, tx, rx, len);
++	if (cmd == 0xab && len == 0) // Release deep power-down before probing the flash.
++		std::this_thread::sleep_for(std::chrono::microseconds(200));
+ 	return 0;
+ }
+ 
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixTi60 };
++	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixTi60, Slg47910 };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);
+@@ -20,6 +20,7 @@
+ 	void configureIce40(const uint8_t *data, uint32_t length);
+ 	void configureGateMate(const uint8_t *data, uint32_t length);
+ 	void configureEfinix(const uint8_t *data, uint32_t length);
++	void configureSlg47910(const uint8_t *data, uint32_t length);
+ 
+  private:
+ 	void transfer(const uint8_t *command_byte, const uint8_t *tx, uint8_t *rx, uint32_t len,
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -40,6 +40,7 @@
+ #define FLASH_4SE      0x21
+ /* read configuration register */
+ #define FLASH_RDCR     0x35
++#define AT25FF041A_RDSR3 0x15
+ #define MX25L_RDCR     0x15
+ /* write function register (at least ISSI) */
+ #define FLASH_WRFR     0x42
+@@ -84,6 +85,8 @@
+ /* Global Block Protection unlock */
+ #define FLASH_ULBPR 0x98
+ 
++constexpr uint32_t at25ff041a_jedec = 0x1f4408;
++
+ SPIFlash::SPIFlash(FlashInterface *spi, bool unprotect, int8_t verbose):
+ 	_spi(spi), _verbose(verbose), _jedec_id(0),
+ 	_flash_model(NULL), _unprotect(unprotect), _must_relock(false),
+@@ -113,6 +116,9 @@
+ 	uint8_t bp = 0;
+     // timeout my be selected on flash size 
+ 	uint32_t timeout=2000000;
++	if (!skip_bp_check && (_jedec_id >> 8) == at25ff041a_jedec &&
++	    !at25ff041a_unprotected(read_status_reg()))
++		return -1;
+ 	if (!skip_bp_check) {
+ 		if (verbose)
+ 			printInfo("Check Flash Protection: ", false);
+@@ -384,6 +390,22 @@
+ 	return true;
+ }
+ 
++bool SPIFlash::at25ff041a_unprotected(uint8_t sr1)
++{
++	uint8_t sr2 = 0, sr3 = 0;
++	if (_spi->spi_put(FLASH_RDCR, NULL, &sr2, 1) != 0 ||
++	    _spi->spi_put(AT25FF041A_RDSR3, NULL, &sr3, 1) != 0) {
++		printError("AT25FF041A: could not read protection registers");
++		return false;
++	}
++	// The generic BP range code cannot interpret CMPRT, BPSIZE or WPS.
++	if ((sr1 & 0x1c) || (sr2 & 0x40) || (sr3 & 0x04)) {
++		printError("AT25FF041A: erase/program requires an unprotected array");
++		return false;
++	}
++	return true;
++}
++
+ bool SPIFlash::prepare_flash(const int base_addr, const int len)
+ {
+ 	/* If flash not already detected: do that here */
+@@ -418,6 +440,8 @@
+ 			return false;
+ 		}
+ 		// if device has block protect
++		if ((_jedec_id >> 8) == at25ff041a_jedec)
++			return at25ff041a_unprotected(_status);
+ 		if (_flash_model->bp_len != 0) {
+ 			/* compute protected area */
+ 			int8_t tb = get_tb();
+@@ -845,6 +869,10 @@
+ 
+ int SPIFlash::disable_protection()
+ {
++	if ((_jedec_id >> 8) == at25ff041a_jedec) {
++		printError("AT25FF041A: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	// nothing to do
+ 	if (_flash_model && _flash_model->bp_len == 0)
+ 		return 0;
+@@ -874,6 +902,10 @@
+  */
+ int SPIFlash::enable_protection(uint8_t protect_code)
+ {
++	if ((_jedec_id >> 8) == at25ff041a_jedec) {
++		printError("AT25FF041A: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	// known device but no bp
+ 	if (_flash_model && _flash_model->bp_len == 0) {
+ 		printWarn("device has no block protection");
+diff --git a/src/spiFlash.hpp b/src/spiFlash.hpp
+--- a/src/spiFlash.hpp
++++ b/src/spiFlash.hpp
+@@ -157,6 +157,7 @@
+ 
+ 	private:
+ 		bool prepare_flash(const int base_addr, const int len);
++		bool at25ff041a_unprotected(uint8_t sr1);
+ 
+ 	public:
+ 		/*!
+diff --git a/src/spiFlashdb.hpp b/src/spiFlashdb.hpp
+--- a/src/spiFlashdb.hpp
++++ b/src/spiFlashdb.hpp
+@@ -1002,6 +1002,22 @@
+ 		.quad_mask = (1 << 1),
+ 		.global_lock = false,
+ 	}},
++	{0x1f4408, {
++		.manufacturer = "Renesas",
++		.model = "AT25FF041A",
++		.nr_sector = 8,
++		.sector_erase = true,
++		.subsector_erase = true,
++		.has_extended = false,
++		.tb_otp = false,
++		.tb_offset = (1 << 5),
++		.tb_register = STATR,
++		.bp_len = 3,
++		.bp_offset = {(1 << 2), (1 << 3), (1 << 4), 0},
++		.quad_register = CONFR,
++		.quad_mask = (1 << 1),
++		.global_lock = false,
++	}},
+ 	{0x1f4701, {
+ 		.manufacturer = "Adesto",
+ 		.model = "AT25DF321A",

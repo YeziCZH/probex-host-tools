@@ -1,0 +1,199 @@
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -358,7 +358,7 @@
+     fn handshake(&mut self) -> Result<(), HpmProbeError> {
+         let response = self.transport.exchange(
+             TUNNEL_CONTROL,
+-            &[protocol::CONTROL_HELLO, 0x01, 0x01, 0x00, 0x00, 0x20],
++            &[protocol::CONTROL_HELLO, 0x02, 0x02, 0x00, 0xf4, 0x1f],
+         )?;
+         let hello = protocol::parse_hello(&response)?;
+         self.transport.set_max_payload(hello.max_payload);
+--- a/probe-rs/src/probe/hpmprobe/protocol.rs
++++ b/probe-rs/src/probe/hpmprobe/protocol.rs
+@@ -1,7 +1,7 @@
+ //! HPM Prober vendor protocol.
+ //!
+ //! Wire format:
+-//! `[tunnel_id, flags, payload_len_le16, payload...]`
++//! `[tunnel_id, flags, tag_le16, body_len_le16, opcode, instance/status, body...]`
+ //!
+ //! The probe is a WinUSB composite device: interface 0 is the vendor tunnel,
+ //! bulk OUT `0x02`, bulk IN `0x81`. This driver uses the RISC-V debug tunnel
+@@ -19,8 +19,8 @@
+ pub const TUNNEL_RISCV: u8 = 0x01;
+ pub const TUNNEL_JTAG: u8 = 0x02;
+ 
+-pub const FRAME_HEADER_SIZE: usize = 4;
+-pub const MAX_PAYLOAD: usize = 8192;
++pub const FRAME_HEADER_SIZE: usize = 8;
++pub const MAX_PAYLOAD: usize = 8180;
+ pub const MAX_FRAME_SIZE: usize = FRAME_HEADER_SIZE + MAX_PAYLOAD;
+ 
+ pub const CONTROL_HELLO: u8 = 0x01;
+@@ -113,12 +113,22 @@
+     }
+ }
+ 
+-pub(crate) fn encode_frame(tunnel: u8, payload: &[u8]) -> Vec<u8> {
+-    let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + payload.len());
+-    frame.push(tunnel);
+-    frame.push(0);
+-    frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+-    frame.extend_from_slice(payload);
++pub(crate) fn encode_frame(tunnel: u8, payload: &[u8], tag: u16) -> Vec<u8> {
++    let padded = matches!((tunnel, payload[0], payload.len()),
++        (3, 0x2a, 13..) | (1, 0x13 | 0x1f | 0x28 | 0x2f, 13..));
++    let body_len = payload.len() - 1 + usize::from(padded);
++    let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + body_len);
++    frame.extend_from_slice(&[tunnel, 0]);
++    frame.extend_from_slice(&tag.to_le_bytes());
++    frame.extend_from_slice(&(body_len as u16).to_le_bytes());
++    frame.extend_from_slice(&[payload[0], 0]);
++    if padded {
++        frame.extend_from_slice(&payload[1..12]);
++        frame.push(0);
++        frame.extend_from_slice(&payload[12..]);
++    } else {
++        frame.extend_from_slice(&payload[1..]);
++    }
+     frame
+ }
+ 
+@@ -131,9 +141,9 @@
+ }
+ 
+ pub(crate) fn parse_hello(response: &[u8]) -> Result<Hello, HpmProbeError> {
+-    if response.len() < 11 {
++    if response.len() != 15 {
+         return Err(HpmProbeError::Protocol(format!(
+-            "HELLO response is {} bytes, expected at least 11",
++            "HELLO response is {} bytes, expected 15",
+             response.len()
+         )));
+     }
+@@ -143,7 +153,7 @@
+             "probe advertises an unusable payload limit of {max_payload} bytes"
+         )));
+     }
+-    if response[2] != 1 {
++    if response[2] != 2 {
+         return Err(HpmProbeError::VersionMismatch {
+             major: response[2],
+             minor: response[3],
+@@ -245,19 +255,19 @@
+ 
+     #[test]
+     fn frame_matches_the_firmware_header() {
+-        let frame = encode_frame(TUNNEL_RISCV, &[0x10, 0x04, 0xB1, 0x07]);
+-        assert_eq!(frame, vec![0x01, 0x00, 0x04, 0x00, 0x10, 0x04, 0xB1, 0x07]);
++        let frame = encode_frame(TUNNEL_RISCV, &[0x10, 0x04, 0xB1, 0x07], 0x1234);
++        assert_eq!(frame, vec![0x01, 0x00, 0x34, 0x12, 0x03, 0x00, 0x10, 0, 0x04, 0xB1, 0x07]);
+     }
+ 
+     #[test]
+     fn hello_is_parsed() {
+         let response = [
+-            0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0x20, 0x11, 0x22, 0x33, 0x44,
++            0x01, 0x00, 0x02, 0, 0, 0xf4, 0x1f, 0x11, 0x22, 0x33, 0x44, 0, 0x36, 0x6e, 1,
+         ];
+         let hello = parse_hello(&response).unwrap();
+-        assert_eq!(hello.major, 1);
+-        assert_eq!(hello.minor, 2);
+-        assert_eq!(hello.max_payload, 8192);
++        assert_eq!(hello.major, 2);
++        assert_eq!(hello.minor, 0);
++        assert_eq!(hello.max_payload, 8180);
+         assert_eq!(hello.nonce, 0x4433_2211);
+     }
+ 
+--- a/probe-rs/src/probe/hpmprobe/usb.rs
++++ b/probe-rs/src/probe/hpmprobe/usb.rs
+@@ -24,6 +24,8 @@
+     writer: EndpointWrite<Bulk>,
+     max_payload: usize,
+     failed: bool,
++    request_tag: u16,
++    cjtag: bool,
+ }
+ 
+ impl fmt::Debug for HpmUsbTransport {
+@@ -66,6 +68,8 @@
+             writer,
+             max_payload: MAX_PAYLOAD,
+             failed: false,
++            request_tag: 0,
++            cjtag: false,
+         })
+     }
+ 
+@@ -108,7 +112,14 @@
+             )));
+         }
+ 
+-        let frame = protocol::encode_frame(tunnel, payload);
++        let wire_tunnel = match (tunnel, payload[0]) {
++            (0, 0x28..=0x30) => 3,
++            (1, 0x32 | 0x33) => 4,
++            (2, _) if self.cjtag => 5,
++            _ => tunnel,
++        };
++        self.request_tag = self.request_tag.wrapping_add(1).max(1);
++        let frame = protocol::encode_frame(wire_tunnel, payload, self.request_tag);
+         self.writer.write_all(&frame)?;
+         // Each tunnel frame must end at a USB transfer boundary. submit_end
+         // emits the short packet / ZLP the firmware parser expects.
+@@ -119,32 +130,31 @@
+         self.read_exact(&mut header)?;
+         let response_tunnel = header[0];
+         let flags = header[1];
+-        let payload_len = u16::from_le_bytes([header[2], header[3]]) as usize;
+-        if payload_len > self.max_payload {
++        let payload_len = u16::from_le_bytes([header[4], header[5]]) as usize;
++        if payload_len > MAX_PAYLOAD {
+             return Err(HpmProbeError::Protocol(format!(
+                 "response payload {payload_len} exceeds negotiated maximum {}",
+                 self.max_payload
+             )));
+         }
+ 
+-        let mut response = vec![0u8; payload_len];
+-        self.read_exact(&mut response)?;
++        let mut response = vec![0u8; payload_len + 2];
++        response[..2].copy_from_slice(&header[6..8]);
++        self.read_exact(&mut response[2..])?;
+ 
+-        if response_tunnel != tunnel {
++        if u16::from_le_bytes([header[2], header[3]]) != self.request_tag {
++            return Err(HpmProbeError::Protocol("response tag mismatch".into()));
++        }
++        if response_tunnel != wire_tunnel {
+             return Err(HpmProbeError::Protocol(format!(
+-                "response tunnel 0x{response_tunnel:02x}, expected 0x{tunnel:02x}"
++                "response tunnel 0x{response_tunnel:02x}, expected 0x{wire_tunnel:02x}"
+             )));
+         }
+-        if flags & !0x04 != 0x01 {
++        if response[1] > 0x0f || flags != if response[1] == 0 { 1 } else { 5 } {
+             return Err(HpmProbeError::Protocol(format!(
+                 "unexpected response flags 0x{flags:02x}"
+             )));
+         }
+-        if response.len() < 2 {
+-            return Err(HpmProbeError::Protocol(
+-                "response does not contain opcode and status".into(),
+-            ));
+-        }
+         if response[0] != payload[0] {
+             return Err(HpmProbeError::Protocol(format!(
+                 "response opcode 0x{:02x}, expected 0x{:02x}",
+@@ -160,6 +170,9 @@
+             });
+         }
+ 
++        if tunnel == 0 && payload[0] == 0x21 {
++            self.cjtag = response.get(2) == Some(&2);
++        }
+         Ok(response)
+     }
+ 

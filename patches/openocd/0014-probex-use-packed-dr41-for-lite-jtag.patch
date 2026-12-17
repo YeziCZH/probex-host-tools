@@ -1,0 +1,66 @@
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -280,9 +280,16 @@
+ 	return MIN(sequence_max_clocks, (max_payload - 4U) * 4U);
+ }
+ 
++/* Packed cycles work on either link. Prefer the compact firmware opcode
++ * on four-wire JTAG when present; Lite can batch DR41 using raw 0x02. */
++static bool hpm_use_packed_dr41(void)
++{
++	return transport_type == 2 || (usb_pipeline_enabled && !dr41_batch_supported);
++}
++
+ static bool hpm_dr41_enabled(void)
+ {
+-	bool supported = transport_type == 2 ?
++	bool supported = hpm_use_packed_dr41() ?
+ 		raw_sequence_supported && raw_packed_supported &&
+ 			hpm_packed_clock_limit() >= HPM_DR41_BATCH_MAX * HPM_DR41_SCAN_CLOCKS :
+ 		dr41_batch_supported && max_payload >= 4 + HPM_DR41_BATCH_MAX * HPM_DR41_REQUEST_SIZE;
+@@ -911,9 +918,9 @@
+ 	return hpm_sequence_flush() == ERROR_OK ? ERROR_OK : ERROR_JTAG_QUEUE_FAILED;
+ }
+ 
+-/* The packed-cycle command clocks every logical TMS/TDI pair through OScan1
+- * and returns every TDO sample, including the TAP transitions and Idle clocks. */
+-static int hpm_cjtag_dr41_queue(const uint8_t *entries, uint8_t *const *captures, unsigned int count)
++/* The packed-cycle command returns one sample per TMS/TDI pair,
++ * including the TAP transitions and Idle clocks. */
++static int hpm_packed_dr41_queue(const uint8_t *entries, uint8_t *const *captures, unsigned int count)
+ {
+ 	uint8_t request[4 + DIV_ROUND_UP(HPM_SEQUENCE_CLOCKS, 4)] = { 0 };
+ 	uint8_t reply[4 + DIV_ROUND_UP(HPM_SEQUENCE_CLOCKS, 8)];
+@@ -943,7 +950,7 @@
+ 		if (captures[i])
+ 			bit_copy(captures[i], 0, reply + 4, offsets[i], 41);
+ 	tap_set_end_state(TAP_IDLE);
+-	LOG_DEBUG("hpm_probex: packed cJTAG DR41 packet, %u scans, %u clocks", count, clocks);
++	LOG_DEBUG("hpm_probex: packed DR41 packet, %u scans, %u clocks", count, clocks);
+ 	return ERROR_OK;
+ }
+ 
+@@ -981,8 +988,8 @@
+ 	}
+ 	if (count < 2)
+ 		return ERROR_NOT_IMPLEMENTED;
+-	if (transport_type == 2)
+-		return hpm_cjtag_dr41_queue(request + 4, captures, count);
++	if (hpm_use_packed_dr41())
++		return hpm_packed_dr41_queue(request + 4, captures, count);
+ 	buf_set_u32(request + 2, 0, 16, count);
+ 	unsigned int length = sizeof(response);
+ 	if (hpm_prober_exchange(2, request, 4 + count * HPM_DR41_REQUEST_SIZE,
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2697,7 +2697,9 @@
+ the native raw JTAG or cJTAG queue. Enable this before @command{init} with
+ Probe X firmware that supports queued vendor OUT requests. Responses are
+ processed in order. Sleep, transport reset and the end of the OpenOCD JTAG
+-queue wait for all replies. The default is @option{off}.
++queue wait for all replies. On four-wire JTAG, this also enables packed raw
++DR41 batches when the probe supports packed cycles and has no dedicated DR41
++command. The default is @option{off}.
+ @end deffn
+ 
+ @deffn {Command} {hpm_probex dmi_batch} on|off

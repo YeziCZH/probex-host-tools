@@ -1,0 +1,199 @@
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index 407eb9bce..97cb71bbc 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -210,10 +210,36 @@ static const struct adapter_capability_ops hpm_capabilities = {
+ 	.query = hpm_query_capabilities,
+ };
+ 
++#define HPM_JTAG_CAP_DR41_BATCH (1U << 5)
++#define HPM_JTAG_DR41_ALL_CLOCKS_MINOR 4U
++#define HPM_DR41_BATCH_MAX 256U
++#define HPM_DR41_REQUEST_SIZE 8U
++#define HPM_DR41_CAPTURE_SIZE 6U
++#define HPM_DR41_MAX_IDLE 512U
++
++static bool dr41_batch_enabled;
++static bool dr41_batch_supported;
++static bool sequence_queue_enabled = true;
++
++static bool hpm_dr41_enabled(void)
++{
++	return dr41_batch_enabled && dr41_batch_supported && sequence_queue_enabled &&
++		configured && transport_type == 1 &&
++		max_payload >= 4 + HPM_DR41_BATCH_MAX * HPM_DR41_REQUEST_SIZE &&
++		tap_get_tms_path(TAP_IDLE, TAP_DRSHIFT) == 1 &&
++		tap_get_tms_path_len(TAP_IDLE, TAP_DRSHIFT) == 3 &&
++		tap_get_tms_path(TAP_DRSHIFT, TAP_IDLE) == 3 &&
++		tap_get_tms_path_len(TAP_DRSHIFT, TAP_IDLE) == 3;
++}
++
+ static int hpm_query_raw_capabilities(uint32_t *supported, uint32_t *enabled)
+ {
+ 	*supported = ADAPTER_CAP_RISCV_DMI_READ_BATCH;
+ 	*enabled = dmi_batch_enabled ? ADAPTER_CAP_RISCV_DMI_READ_BATCH : 0;
++	if (hpm_dr41_enabled()) {
++		*supported |= ADAPTER_CAP_RISCV_DR41_BATCH;
++		*enabled |= ADAPTER_CAP_RISCV_DR41_BATCH;
++	}
+ 	return ERROR_OK;
+ }
+ 
+@@ -507,7 +533,6 @@ struct hpm_sequence_packet {
+ 
+ static struct hpm_sequence_packet sequence_packet;
+ static unsigned int sequence_max_clocks = HPM_RAW_LEGACY_BITS;
+-static bool sequence_queue_enabled = true;
+ 
+ static void hpm_sequence_reset_packet(void)
+ {
+@@ -760,6 +785,56 @@ static int hpm_sequence_queue(struct jtag_command *queue)
+ 	return hpm_sequence_flush() == ERROR_OK ? ERROR_OK : ERROR_JTAG_QUEUE_FAILED;
+ }
+ 
++/* Match the entire queue before issuing clocks. Idle-to-Idle DR scans
++ * return the same captured bits and preserve explicit runtest clocks. */
++static int hpm_try_dr41_queue(struct jtag_command *queue)
++{
++	if (!hpm_dr41_enabled() || tap_get_state() != TAP_IDLE)
++		return ERROR_NOT_IMPLEMENTED;
++	uint8_t request[4 + HPM_DR41_BATCH_MAX * HPM_DR41_REQUEST_SIZE] = { 0x08 };
++	uint8_t response[2 + HPM_DR41_BATCH_MAX * HPM_DR41_CAPTURE_SIZE];
++	uint8_t *captures[HPM_DR41_BATCH_MAX];
++	unsigned int count = 0;
++	for (struct jtag_command *cmd = queue; cmd; cmd = cmd->next) {
++		if (cmd->type != JTAG_SCAN || count == HPM_DR41_BATCH_MAX)
++			return ERROR_NOT_IMPLEMENTED;
++		struct scan_command *scan = cmd->cmd.scan;
++		if (scan->ir_scan || scan->end_state != TAP_IDLE || scan->num_fields != 1 ||
++				scan->fields[0].num_bits != 41)
++			return ERROR_NOT_IMPLEMENTED;
++		uint8_t *entry = request + 4 + count * HPM_DR41_REQUEST_SIZE;
++		if (scan->fields[0].out_value)
++			memcpy(entry, scan->fields[0].out_value, HPM_DR41_CAPTURE_SIZE);
++		entry[5] &= 1;
++		captures[count++] = scan->fields[0].in_value;
++		unsigned int idle = 0;
++		while (cmd->next && cmd->next->type == JTAG_RUNTEST) {
++			cmd = cmd->next;
++			if (cmd->cmd.runtest->end_state != TAP_IDLE ||
++					cmd->cmd.runtest->num_cycles > HPM_DR41_MAX_IDLE - idle)
++				return ERROR_NOT_IMPLEMENTED;
++			idle += cmd->cmd.runtest->num_cycles;
++		}
++		buf_set_u32(entry + HPM_DR41_CAPTURE_SIZE, 0, 16, idle);
++	}
++	if (count < 2)
++		return ERROR_NOT_IMPLEMENTED;
++	buf_set_u32(request + 2, 0, 16, count);
++	unsigned int length = sizeof(response);
++	if (hpm_prober_exchange(2, request, 4 + count * HPM_DR41_REQUEST_SIZE,
++			response, &length) != ERROR_OK ||
++			length != 2 + count * HPM_DR41_CAPTURE_SIZE) {
++		raw_failed = true;
++		return ERROR_JTAG_QUEUE_FAILED;
++	}
++	LOG_DEBUG("hpm_probex: compact DR41 packet, %u scans", count);
++	for (unsigned int i = 0; i < count; ++i)
++		if (captures[i])
++			bit_copy(captures[i], 0, response + 2 + i * HPM_DR41_CAPTURE_SIZE, 0, 41);
++	tap_set_end_state(TAP_IDLE);
++	return ERROR_OK;
++}
++
+ static int hpm_execute_queue(struct jtag_command *queue)
+ {
+ 	if (raw_mode) {
+@@ -771,6 +846,11 @@ static int hpm_execute_queue(struct jtag_command *queue)
+ 				}
+ 			}
+ 		}
++		if (raw_failed)
++			return ERROR_JTAG_QUEUE_FAILED;
++		int compact = hpm_try_dr41_queue(queue);
++		if (compact != ERROR_NOT_IMPLEMENTED)
++			return compact;
+ 		if (raw_sequence_supported && sequence_queue_enabled)
+ 			return hpm_sequence_queue(queue);
+ 		for (struct jtag_command *cmd = queue; cmd;) {
+@@ -914,6 +994,7 @@ static int hpm_init(void)
+ 	raw_has_capture = false;
+ 	raw_failed = false;
+ 	raw_sequence_supported = false;
++	dr41_batch_supported = false;
+ 	raw_max_bits = HPM_RAW_LEGACY_BITS;
+ 	sequence_max_clocks = HPM_RAW_LEGACY_BITS;
+ 	static const uint16_t vids[] = { 0x34b7, 0x34b7, 0 };
+@@ -972,6 +1053,9 @@ static int hpm_init(void)
+ 				sequence_max_clocks = MIN(max_cycles, HPM_SEQUENCE_CLOCKS);
+ 			}
+ 			raw_sequence_supported = features & (1U << 2);
++			/* Earlier experimental firmware advertised DR41 for only some clocks. */
++			dr41_batch_supported = info[3] >= HPM_JTAG_DR41_ALL_CLOCKS_MINOR &&
++				(features & HPM_JTAG_CAP_DR41_BATCH) != 0;
+ 			if (features & HPM_JTAG_CAP_SEQUENCE_FREQUENCIES)
+ 				hpm_query_sequence_clocks(info);
+ 		}
+@@ -1094,7 +1178,17 @@ COMMAND_HANDLER(hpm_sequence_queue_command)
+ 	command_print(CMD, "sequence_queue: %s", sequence_queue_enabled ? "on" : "off");
+ 	return ERROR_OK;
+ }
++COMMAND_HANDLER(hpm_dr41_batch_command)
++{
++	if (CMD_ARGC != 1)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	COMMAND_PARSE_ON_OFF(CMD_ARGV[0], dr41_batch_enabled);
++	return ERROR_OK;
++}
++
+ static const struct command_registration hpm_subcommands[] = {
++	{ .name = "dr41_batch", .handler = hpm_dr41_batch_command, .mode = COMMAND_CONFIG,
++	  .help = "Use compact DR41 scan batches for raw JTAG when supported", .usage = "on|off" },
+ 	{ .name = "sequence_queue", .handler = hpm_sequence_queue_command, .mode = COMMAND_ANY,
+ 	  .help = "Use native JTAG queue encoding when sequence packets are supported", .usage = "[on|off]" },
+ 	{ .name = "feature", .handler = hpm_feature_command, .mode = COMMAND_ANY,
+diff --git a/src/jtag/interface.h b/src/jtag/interface.h
+index 9280a3523..d5b3bc63d 100644
+--- a/src/jtag/interface.h
++++ b/src/jtag/interface.h
+@@ -199,6 +199,7 @@ enum riscv_direct_memory_method {
+ #define ADAPTER_CAP_RISCV_MEMORY_PROGBUF  BIT(1)
+ #define ADAPTER_CAP_RISCV_MEMORY_ABSTRACT BIT(2)
+ #define ADAPTER_CAP_RISCV_DMI_READ_BATCH  BIT(3)
++#define ADAPTER_CAP_RISCV_DR41_BATCH      BIT(4)
+ 
+ struct adapter_capability_ops {
+ 	int (*query)(uint32_t *supported, uint32_t *enabled);
+diff --git a/src/target/riscv/riscv-013.c b/src/target/riscv/riscv-013.c
+index 6eb820238..c9ece404b 100644
+--- a/src/target/riscv/riscv-013.c
++++ b/src/target/riscv/riscv-013.c
+@@ -3654,6 +3654,7 @@ static int read_memory_bus_v1(struct target *target, const struct riscv_mem_acce
+ 
+ 	/* JTAG adapters can queue DMI scans. A direct DMI callback completes
+ 	 * each operation immediately, so it does not benefit from batching. */
++	bool compact_dr41 = false;
+ 	bool batch_reads = !adapter_driver->riscv_debug_ops ||
+ 			!adapter_driver->riscv_debug_ops->dmi;
+ 	if (adapter_driver->capabilities && adapter_driver->capabilities->query) {
+@@ -3662,6 +3663,7 @@ static int read_memory_bus_v1(struct target *target, const struct riscv_mem_acce
+ 			batch_reads = false;
+ 		} else if (supported & ADAPTER_CAP_RISCV_DMI_READ_BATCH) {
+ 			batch_reads = batch_reads && (enabled & ADAPTER_CAP_RISCV_DMI_READ_BATCH) != 0;
++			compact_dr41 = (enabled & ADAPTER_CAP_RISCV_DR41_BATCH) != 0;
+ 		}
+ 	}
+ 	unsigned int batch_limit = 1;
+@@ -3670,9 +3672,9 @@ static int read_memory_bus_v1(struct target *target, const struct riscv_mem_acce
+ 		if (size == 4 && bscan_tunnel_ir_width == 0 &&
+ 				riscv_get_dmi_address_bits(target) == 7 &&
+ 				strcmp(adapter_driver->name, "hpm_probex") == 0) {
+-			/* A Probe X sequence packet fits 42 six-record DR41 scans,
+-			 * including the final NOP that retrieves the last read. */
+-			batch_limit = 41;
++			/* Reserve a scan for the NOP that retrieves the last read.
++			 * Compact packets fit 256 DR41 scans, standard packets 42. */
++			batch_limit = compact_dr41 ? 255 : 41;
+ 		}
+ 	}
+ 	while (next_address < end_address) {

@@ -1,0 +1,240 @@
+diff --git a/doc/openocd.texi b/doc/openocd.texi
+index 3ac9b4a90..c4aef9986 100644
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2678,6 +2678,7 @@ JTAG and cJTAG (TCKC) sequence clock settings when the firmware advertises the
+ frequency query. Raw mode buffers readback for scans queued together, so
+ several scans can share a USB exchange. On four-wire JTAG, OpenOCD automatically
+ queues SBA v1 streaming reads when the compact 41-bit scan path is available.
++On cJTAG, it queues these reads when the native sequence queue is active.
+ The probe does not control physical TRST/SRST pins in
+ either mode.
+ @end deffn
+@@ -2693,10 +2694,12 @@ current setting. This command can be used after initialization.
+ 
+ @deffn {Command} {hpm_probex dmi_batch} on|off
+ Override automatic SBA v1 read batching. By default, batching follows the
+-availability of compact four-wire JTAG scans. Use @option{on} to allow queued
+-reads on other raw paths, including cJTAG, or @option{off} for single reads.
+-For eligible 32-bit incrementing reads, a compact packet carries up to 255
+-words plus the final DMI NOP. Standard sequence packets carry up to 41 words
++availability of compact scans on four-wire JTAG or the native sequence queue
++on cJTAG. Use @option{on} to allow queued reads on other raw paths, or
++@option{off} for single reads.
++For eligible 32-bit incrementing reads, a compact four-wire packet or a packed
++cJTAG waveform carries up to 255 words plus the final DMI NOP when the packet
++fits. Standard sequence batches carry up to 41 words
+ plus the NOP for 41-bit DMI. Other eligible reads batch up to 32 words.
+ OpenOCD uses streaming only when
+ the target DM accepts @code{sbreadonaddr}, @code{sbreadondata}, and (for
+@@ -2705,10 +2708,13 @@ use individual address-triggered reads.
+ @end deffn
+ 
+ @deffn {Config Command} {hpm_probex dr41_batch} on|off
+-Before initialization, enable or disable compact packets for matching four-wire
+-JTAG queues. The default is @option{on}. This encoding requires the all-clocks DR41 capability
+-in raw JTAG tunnel version 1.4 or later, the native sequence queue, short TAP
+-paths and sufficient USB payload space. Other queues use the regular encoder.
++Before initialization, enable or disable grouping matching Idle-to-Idle 41-bit
++scans into one USB request. The default is @option{on}. Four-wire JTAG uses
++the all-clocks DR41 capability in raw JTAG tunnel version 1.4 or later.
++cJTAG uses the packed TMS/TDI command, preserving requested Idle clocks and
++capturing TDO at each shift. Both paths require the native sequence queue,
++short TAP paths and sufficient packet capacity. Other queues use the regular
++encoder.
+ @end deffn
+ 
+ In direct mode, the adapter supports a single directly connected TAP and a
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index d82f1e52c..f64c54fa9 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -32,6 +32,7 @@ enum hpm_probex_feature {
+ #define HPM_JTAG_INFO_BYTES 10U
+ #define HPM_SEQUENCE_CLOCK_BITMAP_BYTES 16U
+ #define HPM_SEQUENCE_CLOCK_MAX_MHZ 100U
++#define HPM_JTAG_CAP_PACKED_TMS_TDI (1U << 0)
+ #define HPM_JTAG_CAP_SEQUENCE_FREQUENCIES (1U << 4)
+ 
+ static struct libusb_device_handle *device;
+@@ -44,6 +45,7 @@ static uint32_t configured_hz;
+ static uint8_t transport_type = 1;
+ static bool configured;
+ static bool raw_mode;
++static bool raw_packed_supported;
+ static bool raw_sequence_supported;
+ static bool dmi_batch_enabled;
+ static bool dmi_batch_configured;
+@@ -217,16 +219,26 @@ static const struct adapter_capability_ops hpm_capabilities = {
+ #define HPM_DR41_REQUEST_SIZE 8U
+ #define HPM_DR41_CAPTURE_SIZE 6U
+ #define HPM_DR41_MAX_IDLE 512U
++/* Three clocks into Shift-DR, 41 shifts (last exits), two back to Idle. */
++#define HPM_DR41_SCAN_CLOCKS (3U + 41U + 2U)
+ 
+ static bool dr41_batch_enabled = true;
+ static bool dr41_batch_supported;
+ static bool sequence_queue_enabled = true;
++static unsigned int sequence_max_clocks = HPM_RAW_LEGACY_BITS;
++
++static unsigned int hpm_packed_clock_limit(void)
++{
++	return MIN(sequence_max_clocks, (max_payload - 4U) * 4U);
++}
+ 
+ static bool hpm_dr41_enabled(void)
+ {
+-	return dr41_batch_enabled && dr41_batch_supported && sequence_queue_enabled &&
+-		configured && transport_type == 1 &&
+-		max_payload >= 4 + HPM_DR41_BATCH_MAX * HPM_DR41_REQUEST_SIZE &&
++	bool supported = transport_type == 2 ?
++		raw_sequence_supported && raw_packed_supported &&
++			hpm_packed_clock_limit() >= HPM_DR41_BATCH_MAX * HPM_DR41_SCAN_CLOCKS :
++		dr41_batch_supported && max_payload >= 4 + HPM_DR41_BATCH_MAX * HPM_DR41_REQUEST_SIZE;
++	return configured && dr41_batch_enabled && sequence_queue_enabled && supported &&
+ 		tap_get_tms_path(TAP_IDLE, TAP_DRSHIFT) == 1 &&
+ 		tap_get_tms_path_len(TAP_IDLE, TAP_DRSHIFT) == 3 &&
+ 		tap_get_tms_path(TAP_DRSHIFT, TAP_IDLE) == 3 &&
+@@ -236,7 +248,9 @@ static bool hpm_dr41_enabled(void)
+ static int hpm_query_raw_capabilities(uint32_t *supported, uint32_t *enabled)
+ {
+ 	const bool compact = hpm_dr41_enabled();
+-	const bool batch_reads = dmi_batch_configured ? dmi_batch_enabled : compact;
++	const bool cjtag_sequences = configured && transport_type == 2 && raw_sequence_supported &&
++		sequence_queue_enabled;
++	const bool batch_reads = dmi_batch_configured ? dmi_batch_enabled : (compact || cjtag_sequences);
+ 	*supported = ADAPTER_CAP_RISCV_DMI_READ_BATCH;
+ 	*enabled = batch_reads ? ADAPTER_CAP_RISCV_DMI_READ_BATCH : 0;
+ 	if (compact) {
+@@ -309,16 +323,28 @@ static uint8_t raw_samples[HPM_RAW_SAMPLES];
+ static unsigned int raw_bits, raw_samples_head, raw_samples_count;
+ static bool raw_pending_sample, raw_has_capture, raw_failed;
+ 
++static void hpm_packed_symbol(uint8_t *cycles, unsigned int clock, unsigned int symbol)
++{
++	cycles[clock / 4] |= symbol << (2 * (clock % 4));
++}
++
++static int hpm_exchange_packed(uint8_t *request, unsigned int clocks, uint8_t *reply, unsigned int capacity)
++{
++	request[0] = 0x02;
++	request[1] = 0;
++	buf_set_u32(request + 2, 0, 16, clocks);
++	if (hpm_prober_exchange(2, request, 4 + DIV_ROUND_UP(clocks, 4), reply, &capacity) != ERROR_OK ||
++			capacity != 4 + DIV_ROUND_UP(clocks, 8) || buf_get_u32(reply + 2, 0, 16) != clocks)
++		return ERROR_FAIL;
++	return ERROR_OK;
++}
++
+ static int hpm_raw_flush_packed(void)
+ {
+-	uint8_t req[4 + sizeof(raw_cycles)] = {0x02, 0};
++	uint8_t req[4 + sizeof(raw_cycles)];
+ 	uint8_t rep[4 + HPM_RAW_BITS / 8];
+-	unsigned int n = sizeof(rep);
+-	req[2] = raw_bits;
+-	req[3] = raw_bits >> 8;
+ 	memcpy(req + 4, raw_cycles, (raw_bits + 3) / 4);
+-	if (hpm_prober_exchange(2, req, 4 + (raw_bits + 3) / 4, rep, &n) != ERROR_OK ||
+-			n != 4 + (raw_bits + 7) / 8 || buf_get_u32(rep + 2, 0, 16) != raw_bits) {
++	if (hpm_exchange_packed(req, raw_bits, rep, sizeof(rep)) != ERROR_OK) {
+ 		goto fail;
+ 	}
+ 	for (unsigned int i = 0; i < raw_bits; i++) {
+@@ -442,11 +468,10 @@ static int hpm_raw_write(int tck, int tms, int tdi)
+ 		return ERROR_FAIL;
+ 	}
+ 	unsigned int bit = raw_bits++;
+-	unsigned int shift = (bit % 4) * 2;
+ 	if (bit % 4 == 0) {
+ 		raw_cycles[bit / 4] = 0;
+ 	}
+-	raw_cycles[bit / 4] |= ((tdi & 1) | ((tms & 1) << 1)) << shift;
++	hpm_packed_symbol(raw_cycles, bit, (tdi & 1) | ((tms & 1) << 1));
+ 	raw_capture[bit] = raw_pending_sample;
+ 	raw_has_capture |= raw_pending_sample;
+ 	raw_pending_sample = false;
+@@ -535,7 +560,6 @@ struct hpm_sequence_packet {
+ };
+ 
+ static struct hpm_sequence_packet sequence_packet;
+-static unsigned int sequence_max_clocks = HPM_RAW_LEGACY_BITS;
+ 
+ static void hpm_sequence_reset_packet(void)
+ {
+@@ -788,6 +812,42 @@ static int hpm_sequence_queue(struct jtag_command *queue)
+ 	return hpm_sequence_flush() == ERROR_OK ? ERROR_OK : ERROR_JTAG_QUEUE_FAILED;
+ }
+ 
++/* The packed-cycle command clocks every logical TMS/TDI pair through OScan1
++ * and returns every TDO sample, including the TAP transitions and Idle clocks. */
++static int hpm_cjtag_dr41_queue(const uint8_t *entries, uint8_t *const *captures, unsigned int count)
++{
++	uint8_t request[4 + DIV_ROUND_UP(HPM_SEQUENCE_CLOCKS, 4)] = { 0 };
++	uint8_t reply[4 + DIV_ROUND_UP(HPM_SEQUENCE_CLOCKS, 8)];
++	uint16_t offsets[HPM_DR41_BATCH_MAX];
++	unsigned int clocks = 0;
++	unsigned int limit = hpm_packed_clock_limit();
++	for (unsigned int i = 0; i < count; ++i) {
++		const uint8_t *entry = entries + i * HPM_DR41_REQUEST_SIZE;
++		unsigned int idle = buf_get_u32(entry + HPM_DR41_CAPTURE_SIZE, 0, 16);
++		unsigned int scan_clocks = HPM_DR41_SCAN_CLOCKS + idle;
++		if (scan_clocks > limit - clocks)
++			return ERROR_NOT_IMPLEMENTED;
++		hpm_packed_symbol(request + 4, clocks, 2); /* Idle -> Select-DR */
++		unsigned int first = clocks + 3;
++		offsets[i] = first;
++		for (unsigned int bit = 0; bit < 41; ++bit)
++			hpm_packed_symbol(request + 4, first + bit, (entry[bit / 8] >> (bit % 8)) & 1);
++		hpm_packed_symbol(request + 4, first + 40, 2); /* last shift -> Exit1 */
++		hpm_packed_symbol(request + 4, first + 41, 2); /* Exit1 -> Update */
++		clocks += scan_clocks;
++	}
++	if (hpm_exchange_packed(request, clocks, reply, sizeof(reply)) != ERROR_OK) {
++		raw_failed = true;
++		return ERROR_JTAG_QUEUE_FAILED;
++	}
++	for (unsigned int i = 0; i < count; ++i)
++		if (captures[i])
++			bit_copy(captures[i], 0, reply + 4, offsets[i], 41);
++	tap_set_end_state(TAP_IDLE);
++	LOG_DEBUG("hpm_probex: packed cJTAG DR41 packet, %u scans, %u clocks", count, clocks);
++	return ERROR_OK;
++}
++
+ /* Match the entire queue before issuing clocks. Idle-to-Idle DR scans
+  * return the same captured bits and preserve explicit runtest clocks. */
+ static int hpm_try_dr41_queue(struct jtag_command *queue)
+@@ -822,5 +882,7 @@ static int hpm_try_dr41_queue(struct jtag_command *queue)
+ 	}
+ 	if (count < 2)
+ 		return ERROR_NOT_IMPLEMENTED;
++	if (transport_type == 2)
++		return hpm_cjtag_dr41_queue(request + 4, captures, count);
+ 	buf_set_u32(request + 2, 0, 16, count);
+ 	unsigned int length = sizeof(response);
+@@ -996,6 +1058,7 @@ static int hpm_init(void)
+ 	raw_pending_sample = false;
+ 	raw_has_capture = false;
+ 	raw_failed = false;
++	raw_packed_supported = false;
+ 	raw_sequence_supported = false;
+ 	dr41_batch_supported = false;
+ 	raw_max_bits = HPM_RAW_LEGACY_BITS;
+@@ -1055,6 +1118,7 @@ static int hpm_init(void)
+ 				raw_max_bits = MIN(max_cycles, HPM_RAW_BITS);
+ 				sequence_max_clocks = MIN(max_cycles, HPM_SEQUENCE_CLOCKS);
+ 			}
++			raw_packed_supported = features & HPM_JTAG_CAP_PACKED_TMS_TDI;
+ 			raw_sequence_supported = features & (1U << 2);
+ 			/* Earlier experimental firmware advertised DR41 for only some clocks. */
+ 			dr41_batch_supported = info[3] >= HPM_JTAG_DR41_ALL_CLOCKS_MINOR &&
+@@ -1192,7 +1256,7 @@ COMMAND_HANDLER(hpm_dr41_batch_command)
+ 
+ static const struct command_registration hpm_subcommands[] = {
+ 	{ .name = "dr41_batch", .handler = hpm_dr41_batch_command, .mode = COMMAND_CONFIG,
+-	  .help = "Use compact DR41 scan batches for raw JTAG when supported", .usage = "on|off" },
++	  .help = "Batch matching raw JTAG or cJTAG DR41 scans when supported", .usage = "on|off" },
+ 	{ .name = "sequence_queue", .handler = hpm_sequence_queue_command, .mode = COMMAND_ANY,
+ 	  .help = "Use native JTAG queue encoding when sequence packets are supported", .usage = "[on|off]" },
+ 	{ .name = "feature", .handler = hpm_feature_command, .mode = COMMAND_ANY,

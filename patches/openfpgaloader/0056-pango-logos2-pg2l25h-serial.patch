@@ -1,0 +1,23 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -253,6 +253,8 @@
+ 	JTAG_BOARD("spartanEdgeAccelBoard", "",               "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec45",          "xc6slx45tfgg484",      "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("spec150",         "xc6slx150tfgg484",     "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	SPI_BOARD("pg2l25h_mbg325_serial", "pango", "pg2l25h", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("pg2l50h_fbg484_serial", "pango", "pg2l50h", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("pg2l100h_fbg676_serial", "pango", "pg2l100h", "probex",
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -967,6 +967,7 @@
+ 			bool logos2;
+ 		} pango_profiles[] = {
+ 			{"pgl22g_mbg324_sspi", "PGL22G-MBG324", "Logos-PGL22G-", "-MBG324", 0x00303899U, false},
++			{"pg2l25h_mbg325_serial", "PG2L25H-MBG325", "Logos2-PG2L25H-", "-MBG325", 0x00600899U, true},
+ 			{"pg2l50h_fbg484_serial", "PG2L50H-FBG484", "Logos2-PG2L50H-", "-FBG484", 0x00601899U, true},
+ 			{"pg2l100h_fbg676_serial", "PG2L100H-FBG676", "Logos2-PG2L100H-", "-FBG676", 0x00602899U, true},
+ 			{"pg2l200h_fbb676_serial", "PG2L200H-FBB676", "Logos2-PG2L200H-", "-FBB676", 0x00603899U, true},

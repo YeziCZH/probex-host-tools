@@ -1,0 +1,6 @@
+# Preserve upstream hashes, diff context and empty TSV columns.
+crates/rv32-breakpoint-step/vendor/** -text -whitespace
+*.patch -text -whitespace
+*.tsv -text -whitespace
+desktop/assets/**/*LICENSE.txt -text -whitespace
+desktop/assets/*NOTICE.txt -text -whitespace

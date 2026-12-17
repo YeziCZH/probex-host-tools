@@ -1,0 +1,447 @@
+diff --git a/probe-rs/src/probe/hpmprobe/jtag.rs b/probe-rs/src/probe/hpmprobe/jtag.rs
+index 78257d78..dd21c87e 100644
+--- a/probe-rs/src/probe/hpmprobe/jtag.rs
++++ b/probe-rs/src/probe/hpmprobe/jtag.rs
+@@ -1,5 +1,7 @@
+ //! Native Probe X JTAG sequence packets.
+ 
++use std::ops::Range;
++
+ use bitvec::{
+     field::BitField, order::Lsb0, slice::BitSlice, store::BitStore, vec::BitVec, view::BitView,
+ };
+@@ -11,10 +13,10 @@ use crate::probe::{
+     jtag::{Step, distribute_captures, tms_runs, walk_batch},
+ };
+ 
+-#[derive(Debug)]
++#[derive(Debug, Default)]
+ struct Packet {
+     request: Vec<u8>,
+-    captures: Vec<usize>,
++    captures: Vec<Range<usize>>,
+     reply_len: usize,
+     clocks: usize,
+     records: usize,
+@@ -44,11 +46,22 @@ impl Packet {
+         }
+     }
+ 
++    fn packed() -> Self {
++        Self {
++            request: vec![protocol::JTAG_EXECUTE, 0, 0, 0],
++            reply_len: 4,
++            ..Self::default()
++        }
++    }
++
+     fn push_dr41(&mut self, data: &BitSequence, capture: bool, idle: u16) {
+         let bits = data.as_bits().load_le::<u64>().to_le_bytes();
+         self.request.extend_from_slice(&bits[..6]);
+         self.request.extend_from_slice(&idle.to_le_bytes());
+-        self.captures.push(if capture { 41 } else { 0 });
++        if capture {
++            let offset = self.reply_len * 8;
++            self.captures.push(offset..offset + 41);
++        }
+         self.records += 1;
+         self.request[2..4].copy_from_slice(&(self.records as u16).to_le_bytes());
+         self.reply_len += 6;
+@@ -78,14 +91,64 @@ impl Encoder {
+         }
+     }
+ 
++    fn packed(max_payload: usize, max_clocks: usize) -> Self {
++        Self {
++            actions: Vec::new(),
++            packet: Packet::packed(),
++            max_payload,
++            max_clocks: max_clocks.min(max_payload.saturating_sub(4) * 4),
++        }
++    }
++
+     fn flush(&mut self) {
+-        if self.packet.records != 0 {
++        if self.packet.clocks == 0 {
++            return;
++        }
++        let next = if self.packet.request[0] == protocol::JTAG_EXECUTE {
++            self.packet.request[2..4].copy_from_slice(&(self.packet.clocks as u16).to_le_bytes());
++            Packet::packed()
++        } else {
+             self.packet.request[1] = self.packet.records as u8;
+-            self.actions.push(Action::Packet(std::mem::replace(
+-                &mut self.packet,
+-                Packet::new(),
+-            )));
++            Packet::new()
++        };
++        self.actions
++            .push(Action::Packet(std::mem::replace(&mut self.packet, next)));
++    }
++
++    fn push_packed<T: BitStore>(
++        &mut self,
++        tms: bool,
++        capture: bool,
++        bits: &BitSlice<T>,
++    ) -> Result<(), DebugProbeError> {
++        if self.max_clocks == 0 {
++            return Err(DebugProbeError::Other(
++                "Probe X packed-cycle limit is too small".into(),
++            ));
++        }
++        let mut offset = 0;
++        while offset < bits.len() {
++            if self.packet.clocks == self.max_clocks {
++                self.flush();
++            }
++            let start = self.packet.clocks;
++            let count = (bits.len() - offset).min(self.max_clocks - start);
++            let end = start + count;
++            self.packet.request.resize(4 + end.div_ceil(4), 0);
++            // Each logical clock has TDI in bit 0 and TMS in bit 1. The
++            // response includes every TDO sample, even when uncaptured.
++            for (clock, tdi) in (start..end).zip(bits[offset..offset + count].iter().by_vals()) {
++                let symbol = (u8::from(tms) << 1) | u8::from(tdi);
++                self.packet.request[4 + clock / 4] |= symbol << (2 * (clock % 4));
++            }
++            if capture {
++                self.packet.captures.push(32 + start..32 + end);
++            }
++            self.packet.clocks = end;
++            self.packet.reply_len = 4 + end.div_ceil(8);
++            offset += count;
+         }
++        Ok(())
+     }
+ 
+     fn push<T: BitStore>(
+@@ -94,6 +157,9 @@ impl Encoder {
+         capture: bool,
+         bits: &BitSlice<T>,
+     ) -> Result<(), DebugProbeError> {
++        if self.packet.request[0] == protocol::JTAG_EXECUTE {
++            return self.push_packed(tms, capture, bits);
++        }
+         let mut offset = 0;
+         while offset < bits.len() {
+             let merge = !capture
+@@ -131,7 +197,8 @@ impl Encoder {
+                 self.packet.request.push(0);
+                 self.packet.records += 1;
+                 if capture {
+-                    self.packet.captures.push(count);
++                    let offset = self.packet.reply_len * 8;
++                    self.packet.captures.push(offset..offset + count);
+                 }
+             }
+             self.packet
+@@ -306,7 +373,7 @@ fn long_captured_dr41_run(actions: &[Action]) -> bool {
+     for action in actions {
+         match action {
+             Action::Packet(packet) if packet.request[0] == protocol::JTAG_DR41_BATCH => {
+-                if packet.captures.iter().any(|&capture| capture != 41) {
++                if packet.captures.len() != packet.records {
+                     return false;
+                 }
+                 in_run = true;
+@@ -325,9 +392,22 @@ fn encode_batch(
+     max_payload: usize,
+     max_clocks: usize,
+     physical_transport: HpmProbeTransport,
++) -> Result<(TapState, Vec<Action>), DebugProbeError> {
++    encode_steps(
++        start,
++        batch,
++        physical_transport,
++        Encoder::new(max_payload, max_clocks),
++    )
++}
++
++fn encode_steps(
++    start: TapState,
++    batch: &JtagBatch,
++    physical_transport: HpmProbeTransport,
++    mut encoder: Encoder,
+ ) -> Result<(TapState, Vec<Action>), DebugProbeError> {
+     let mut state = start;
+-    let mut encoder = Encoder::new(max_payload, max_clocks);
+     // Probe X cJTAG reacquisition resets the TAP and leaves it in Idle. Treat
+     // that as the logical reset state until the next requested transition.
+     let mut reset_in_idle =
+@@ -457,19 +537,15 @@ fn execute_actions(
+                     "invalid Probe X JTAG response length".into(),
+                 ));
+             }
+-            let mut offset = 2;
+-            for &length in &packet.captures {
+-                let bytes = if packet.request[0] == protocol::JTAG_DR41_BATCH {
+-                    6
+-                } else {
+-                    length.div_ceil(8)
+-                };
+-                if length != 0 {
+-                    captured.extend_from_bitslice(
+-                        &response[offset..offset + bytes].view_bits::<Lsb0>()[..length],
+-                    );
+-                }
+-                offset += bytes;
++            if packet.request[0] == protocol::JTAG_EXECUTE && response[2..4] != packet.request[2..4]
++            {
++                return Err(DebugProbeError::Other(
++                    "invalid Probe X packed-cycle response count".into(),
++                ));
++            }
++            let response = response.view_bits::<Lsb0>();
++            for range in &packet.captures {
++                captured.extend_from_bitslice(&response[range.clone()]);
+             }
+         }
+     }
+@@ -486,6 +562,8 @@ impl HpmProbe {
+             .exchange(protocol::TUNNEL_JTAG, &[protocol::JTAG_GET_INTERFACE_INFO])?;
+         self.jtag_max_clocks = raw_jtag_clock_limit(&info, physical_transport)?;
+         let capabilities = u32::from_le_bytes(info[6..10].try_into().unwrap());
++        self.jtag_packed_cycles = physical_transport == HpmProbeTransport::Cjtag
++            && capabilities & protocol::JTAG_CAP_PACKED_CYCLES != 0;
+         self.jtag_dr41_batch = raw_dr41_supported(&info, physical_transport);
+         if capabilities & protocol::JTAG_CAP_SEQUENCE_FREQUENCIES != 0 {
+             let reply = self.transport.exchange(
+@@ -542,43 +620,50 @@ impl JtagProbe for HpmProbe {
+                 "Probe X JTAG state is unknown; reconnect".into(),
+             )));
+         }
+-        let (state, actions) =
+-            if self.jtag_dr41_batch && self.physical_transport == HpmProbeTransport::Jtag {
+-                let (packed_state, packed) = encode_dr41_batch(
++        let (state, actions) = if self.jtag_packed_cycles {
++            encode_steps(
++                self.jtag_state.tap_state,
++                batch,
++                self.physical_transport,
++                Encoder::packed(self.transport.max_payload(), self.jtag_max_clocks),
++            )
++            .map_err(failed)?
++        } else if self.jtag_dr41_batch && self.physical_transport == HpmProbeTransport::Jtag {
++            let (packed_state, packed) = encode_dr41_batch(
++                self.jtag_state.tap_state,
++                batch,
++                self.transport.max_payload(),
++                self.jtag_max_clocks,
++            )
++            .map_err(failed)?;
++            if long_captured_dr41_run(&packed) {
++                (packed_state, packed)
++            } else {
++                let (state, ordinary) = encode_batch(
+                     self.jtag_state.tap_state,
+                     batch,
+                     self.transport.max_payload(),
+                     self.jtag_max_clocks,
++                    self.physical_transport,
+                 )
+                 .map_err(failed)?;
+-                if long_captured_dr41_run(&packed) {
++                debug_assert_eq!(state, packed_state);
++                if packet_cost(&packed) < packet_cost(&ordinary) {
+                     (packed_state, packed)
+                 } else {
+-                    let (state, ordinary) = encode_batch(
+-                        self.jtag_state.tap_state,
+-                        batch,
+-                        self.transport.max_payload(),
+-                        self.jtag_max_clocks,
+-                        self.physical_transport,
+-                    )
+-                    .map_err(failed)?;
+-                    debug_assert_eq!(state, packed_state);
+-                    if packet_cost(&packed) < packet_cost(&ordinary) {
+-                        (packed_state, packed)
+-                    } else {
+-                        (state, ordinary)
+-                    }
++                    (state, ordinary)
+                 }
+-            } else {
+-                encode_batch(
+-                    self.jtag_state.tap_state,
+-                    batch,
+-                    self.transport.max_payload(),
+-                    self.jtag_max_clocks,
+-                    self.physical_transport,
+-                )
+-                .map_err(failed)?
+-            };
++            }
++        } else {
++            encode_batch(
++                self.jtag_state.tap_state,
++                batch,
++                self.transport.max_payload(),
++                self.jtag_max_clocks,
++                self.physical_transport,
++            )
++            .map_err(failed)?
++        };
+         let captured = execute_actions(&actions, |action| match action {
+             Action::Packet(packet) => {
+                 if packet.request[0] == protocol::JTAG_DR41_BATCH {
+@@ -723,7 +808,10 @@ mod tests {
+                             actual.push((
+                                 bit == 40,
+                                 entry[bit / 8] & (1 << (bit % 8)) != 0,
+-                                packet.captures[i] != 0,
++                                packet
++                                    .captures
++                                    .iter()
++                                    .any(|range| range.start == (2 + i * 6) * 8),
+                             ));
+                         }
+                         actual.extend([(true, false, false), (false, false, false)]);
+@@ -759,22 +847,15 @@ mod tests {
+                     unreachable!()
+                 };
+                 let mut response = vec![0u8; packet.reply_len];
+-                let mut offset = 2;
+-                for &length in &packet.captures {
+-                    let bytes = if packet.request[0] == protocol::JTAG_DR41_BATCH {
+-                        6
+-                    } else {
+-                        length.div_ceil(8)
+-                    };
+-                    for bit in 0..length {
++                for range in &packet.captures {
++                    for bit in range.clone() {
+                         let value = counter % 3 == 0;
+                         counter += 1;
+                         expected_capture.push(value);
+                         if value {
+-                            response[offset + bit / 8] |= 1 << (bit % 8);
++                            response[bit / 8] |= 1 << (bit % 8);
+                         }
+                     }
+-                    offset += bytes;
+                 }
+                 Ok(response)
+             })
+@@ -784,6 +865,84 @@ mod tests {
+         assert_eq!(handles.len(), 258);
+     }
+ 
++    #[test]
++    fn packed_cjtag_preserves_clock_runs_and_capture_ranges() {
++        let mut batch = JtagBatch::new();
++        batch.enter(TapState::ShiftIr);
++        batch.exchange_no_capture(BitSequence::from_u64(5, 0x11));
++        batch.enter(TapState::RunTestIdle);
++        for i in 0..300 {
++            batch.enter(TapState::ShiftDr);
++            let bits = BitSequence::from_u64(41, i * 0x9e37_79b9);
++            if i % 7 == 0 {
++                batch.exchange_no_capture(bits);
++            } else {
++                let _ = batch.exchange(bits);
++            }
++            batch.enter(TapState::RunTestIdle);
++            batch.clock(if i % 13 == 0 { 513 } else { (i % 11) as u32 });
++        }
++        let expected = lowering_batch(TapState::RunTestIdle, &batch);
++        for (max_payload, max_clocks) in [(64, 13), (256, 16320), (8192, 16320)] {
++            let (end, actions) = encode_steps(
++                TapState::RunTestIdle,
++                &batch,
++                HpmProbeTransport::Cjtag,
++                Encoder::packed(max_payload, max_clocks),
++            )
++            .unwrap();
++            assert_eq!(end, TapState::RunTestIdle);
++            let mut actual = Vec::new();
++            let mut check = BitVec::<usize, Lsb0>::new();
++            let mut sample = 0;
++            let captures = execute_actions(&actions, |action| {
++                let Action::Packet(packet) = action else {
++                    panic!("unexpected reset")
++                };
++                assert_eq!(packet.request[0], protocol::JTAG_EXECUTE);
++                let clocks = u16::from_le_bytes(packet.request[2..4].try_into().unwrap()) as usize;
++                assert!(clocks <= max_clocks);
++                assert_eq!(packet.request.len(), 4 + clocks.div_ceil(4));
++                assert_eq!(packet.reply_len, 4 + clocks.div_ceil(8));
++                assert!(packet.request.len() <= max_payload && packet.reply_len <= max_payload);
++                let mut response = vec![0; packet.reply_len];
++                response[2..4].copy_from_slice(&packet.request[2..4]);
++                for index in 0..clocks {
++                    let symbol = (packet.request[4 + index / 4] >> (2 * (index % 4))) & 3;
++                    let tdo = (index + sample) % 7 < 3;
++                    response[4 + index / 8] |= u8::from(tdo) << (index % 8);
++                    let captured = packet
++                        .captures
++                        .iter()
++                        .any(|range| range.contains(&(32 + index)));
++                    if captured {
++                        check.push(tdo);
++                    }
++                    actual.push((symbol & 2 != 0, symbol & 1 != 0, captured));
++                }
++                sample += clocks;
++                Ok(response)
++            })
++            .unwrap();
++            assert_eq!(actual, expected);
++            assert_eq!(captures, check);
++            let mut calls = 0;
++            assert!(
++                execute_actions(&actions, |action| {
++                    calls += 1;
++                    let Action::Packet(packet) = action else {
++                        unreachable!()
++                    };
++                    let mut response = vec![0; packet.reply_len];
++                    response[2] = packet.request[2] ^ 1;
++                    Ok(response)
++                })
++                .is_err()
++            );
++            assert_eq!(calls, 1);
++        }
++    }
++
+     #[test]
+     fn compact_dr41_rejects_nonmatching_scans_and_excess_idle() {
+         let mut batch = JtagBatch::new();
+diff --git a/probe-rs/src/probe/hpmprobe/mod.rs b/probe-rs/src/probe/hpmprobe/mod.rs
+index 170981c1..82a52e1f 100644
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -166,6 +166,7 @@ pub struct HpmProbe {
+     physical_transport: HpmProbeTransport,
+     jtag_state: JtagChainState,
+     jtag_max_clocks: usize,
++    jtag_packed_cycles: bool,
+     jtag_dr41_batch: bool,
+     jtag_failed: bool,
+ }
+@@ -252,6 +253,7 @@ impl HpmProbe {
+             physical_transport,
+             jtag_state: JtagChainState::default(),
+             jtag_max_clocks: 0,
++            jtag_packed_cycles: false,
+             jtag_dr41_batch: false,
+             jtag_failed: false,
+         };
+diff --git a/probe-rs/src/probe/hpmprobe/protocol.rs b/probe-rs/src/probe/hpmprobe/protocol.rs
+index 0c9cdef7..335779d6 100644
+--- a/probe-rs/src/probe/hpmprobe/protocol.rs
++++ b/probe-rs/src/probe/hpmprobe/protocol.rs
+@@ -36,8 +36,10 @@ pub const RISCV_SELECT_HART: u8 = 0x06;
+ pub const CAP_MEMORY_PROGBUF: u32 = 1 << 19;
+ pub const CAP_MEMORY_SBA: u32 = 1 << 30;
+ pub const JTAG_GET_INTERFACE_INFO: u8 = 0x01;
++pub const JTAG_EXECUTE: u8 = 0x02;
+ pub const JTAG_SEQUENCE: u8 = 0x07;
+ pub const JTAG_DR41_BATCH: u8 = 0x08;
++pub const JTAG_CAP_PACKED_CYCLES: u32 = 1 << 0;
+ pub const JTAG_CAP_SEQUENCE: u32 = 1 << 2;
+ pub const JTAG_CAP_CJTAG_RAW: u32 = 1 << 3;
+ pub const JTAG_CAP_SEQUENCE_FREQUENCIES: u32 = 1 << 4;

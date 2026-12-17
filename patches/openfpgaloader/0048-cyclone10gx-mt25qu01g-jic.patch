@@ -1,0 +1,79 @@
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -780,13 +780,17 @@
+ 
+ #if defined(USE_LIBFTDI) || defined(ENABLE_PROBEX)
+ static int direct_spi_flash(const struct arguments &args, FlashInterface &spi, int read_burst,
+-			    ConfigBitstreamParser *image = nullptr)
++			    ConfigBitstreamParser *image = nullptr, uint32_t expected_jedec = 0)
+ {
+ 	SPIFlash flash(&spi, args.unprotect_flash, args.verbose, args.epcql1024);
+ 	if (args.epcs64 && (!flash.is_epcs() || flash.capacity_bytes() != (8U << 20))) {
+ 		printError("Expected an EPCS64 Flash with silicon ID 0x16");
+ 		return EXIT_FAILURE;
+ 	}
++	if (expected_jedec && flash.jedec_id() != expected_jedec) {
++		printError("Cyclone 10 GX JIC requires an MT25QU01G Flash");
++		return EXIT_FAILURE;
++	}
+ 	flash.display_status_reg();
+ 	if (args.detect || args.detect_flash)
+ 		return EXIT_SUCCESS;
+@@ -845,6 +849,24 @@
+ 			} catch (const std::exception &error) {
+ 				printError(error.what());
+ 				return EXIT_FAILURE;
++			}
++		}
++		const auto dot = args.bit_file.find_last_of('.');
++		const auto extension = args.file_type.empty() && dot != std::string::npos ?
++			args.bit_file.substr(dot + 1) : args.file_type;
++		if (extension == "jic" && !args.detect && !args.detect_flash && args.prg_type != Device::RD_FLASH) {
++			try {
++				if (board || args.offset || args.epcql1024 || args.unprotect_flash ||
++					args.protect_flash || args.bulk_erase_flash || args.enable_quad || args.disable_quad ||
++					args.prg_type != Device::WR_FLASH)
++					throw std::runtime_error("Cyclone 10 GX JIC requires direct SPI write at offset zero");
++				QuartusJicParser image(args.bit_file, QuartusJicParser::Model::Cyclone10Gx);
++				image.parse();
++				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::Nor);
++				return direct_spi_flash(args, spi, 64 * 1024, &image, 0x20bb21);
++			} catch (const std::exception &error) {
++				printError(error.what());
++				return EXIT_FAILURE;
+ 			}
+ 		}
+ 		if (board && board->manufacturer == "lattice" && board->fpga_part == "ice40" &&
+diff --git a/src/quartusJicParser.cpp b/src/quartusJicParser.cpp
+--- a/src/quartusJicParser.cpp
++++ b/src/quartusJicParser.cpp
+@@ -15,11 +15,12 @@
+ int QuartusJicParser::parse()
+ {
+ 	const bool de10 = _model == Model::De10Nano;
+-	const uint32_t capacity = (de10 ? 8U : 2U) << 20;
+-	const char *expected_fpga = de10 ? "5CSEBA6" : "EP4CE22";
+-	const char *expected_flash = de10 ? "EPCS64" : "EPCS16";
++	const bool cyclone10 = _model == Model::Cyclone10Gx;
++	const uint32_t capacity = (cyclone10 ? 128U : de10 ? 8U : 2U) << 20;
++	const char *expected_fpga = cyclone10 ? "10CX220Y" : de10 ? "5CSEBA6" : "EP4CE22";
++	const char *expected_flash = cyclone10 ? "MT25QU01G" : de10 ? "EPCS64" : "EPCS16";
+ 	const uint8_t page_header[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0,
+-		static_cast<uint8_t>(de10 ? 4 : 1), 1, 0};
++		static_cast<uint8_t>(capacity >> 21), 1, 0};
+ 	const auto *data = reinterpret_cast<const uint8_t *>(_raw_data.data());
+ 	const size_t size = _raw_data.size();
+ 	if (size < 20 || std::memcmp(data, "JIC", 4) || ARRAY2INT32((data + 4)) != 0)
+diff --git a/src/quartusJicParser.hpp b/src/quartusJicParser.hpp
+--- a/src/quartusJicParser.hpp
++++ b/src/quartusJicParser.hpp
+@@ -6,7 +6,7 @@
+ 
+ class QuartusJicParser : public ConfigBitstreamParser {
+  public:
+-	enum class Model { Ep4ce22, De10Nano };
++	enum class Model { Ep4ce22, De10Nano, Cyclone10Gx };
+ 	QuartusJicParser(const std::string &filename, Model model);
+ 	int parse() override;
+ 

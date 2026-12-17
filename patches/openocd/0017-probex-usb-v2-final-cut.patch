@@ -1,0 +1,347 @@
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -46,14 +46,12 @@
+ static int actual_khz = 1000;
+ static uint32_t configured_hz;
+ static uint8_t transport_type = 1;
+-static bool wch_long_frame;
+ static bool wch_from_sdi;
+ static bool wch_switched_from_sdi;
+ static uint8_t arm_bypass_ir;
+ static uint32_t arm_select;
+ static bool arm_select_valid;
+ static uint64_t arm_bulk_ram_start, arm_bulk_ram_end;
+-static bool arm_bulk_checked, arm_bulk_supported;
+ 
+ static bool hpm_uses_wch(void)
+ {
+@@ -77,12 +75,8 @@
+ static uint16_t reply_tags[2];
+ static unsigned int reply_head, reply_count;
+ 
+-static uint8_t hpm_wire_tunnel(uint8_t tunnel, uint8_t opcode)
++static uint8_t hpm_wire_tunnel(uint8_t tunnel)
+ {
+-	if (tunnel == 0 && opcode >= 0x28 && opcode <= 0x30)
+-		return 3;
+-	if (tunnel == 1 && (opcode == 0x32 || opcode == 0x33))
+-		return 4;
+ 	return tunnel == 2 && transport_type == 2 ? 5 : tunnel;
+ }
+ 
+@@ -90,16 +84,18 @@
+ {
+ 	uint8_t frame[HPM_FRAME_HEADER + HPM_MAX_PAYLOAD];
+ 	int transferred;
+-	if (size > max_payload || !size || failure || !device || reply_count == ARRAY_SIZE(reply_tags))
++	if (!size || size - 1 > max_payload || failure || !device || reply_count == ARRAY_SIZE(reply_tags))
+ 		return ERROR_FAIL;
+ 	if (++next_request_tag == 0)
+ 		next_request_tag = 1;
+-	frame[0] = hpm_wire_tunnel(tunnel, payload[0]);
++	frame[0] = hpm_wire_tunnel(tunnel);
+ 	frame[1] = 0;
+ 	buf_set_u32(frame + 2, 0, 16, next_request_tag);
+-	const bool padded = size > 12 && ((tunnel == 0 && payload[0] == 0x2a) ||
+-		(tunnel == 1 && (payload[0] == 0x13 || payload[0] == 0x1f || payload[0] == 0x28 || payload[0] == 0x2f)));
++	const bool padded = size > 12 && tunnel == 1 &&
++		(payload[0] == 0x13 || payload[0] == 0x1f || payload[0] == 0x28 || payload[0] == 0x2f);
+ 	const unsigned int body = size - 1 + padded;
++	if (body > max_payload)
++		return ERROR_FAIL;
+ 	buf_set_u32(frame + 4, 0, 16, body);
+ 	frame[6] = payload[0];
+ 	frame[7] = 0;
+@@ -141,7 +137,7 @@
+ 	const unsigned int body = buf_get_u32(frame + 4, 0, 16);
+ 	const uint8_t status = frame[7];
+ 	if (!reply_count || buf_get_u32(frame + 2, 0, 16) != reply_tags[reply_head] ||
+-			frame[0] != hpm_wire_tunnel(tunnel, opcode) || frame[6] != opcode ||
++			frame[0] != hpm_wire_tunnel(tunnel) || frame[6] != opcode ||
+ 			status > 0x0f || frame[1] != (status ? 5 : 1) ||
+ 			body + HPM_FRAME_HEADER != (unsigned int)transferred || body + 2 > *reply_size) {
+ 		LOG_ERROR("hpm_probex: malformed V2 response; reconnect the probe");
+@@ -151,9 +147,7 @@
+ 	reply_head = (reply_head + 1U) % ARRAY_SIZE(reply_tags);
+ 	reply_count--;
+ 	if (status != 0) {
+-		if (tunnel == 0 && opcode == 0x2b && status == 1)
+-			return ERROR_NOT_IMPLEMENTED;
+-		if (tunnel == 0 && opcode == 0x29 && status == 4)
++		if (tunnel == 3 && opcode == 0x02 && status == 4)
+ 			return ERROR_WAIT;
+ 		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x", tunnel, opcode, status);
+ 		return ERROR_FAIL;
+@@ -607,12 +601,12 @@
+ 		return ERROR_FAIL;
+ 	}
+ 	uint32_t hz = configured_hz;
+-	uint8_t req[] = { 0x21, transport_type, hz, hz >> 8, hz >> 16, hz >> 24 };
+-	uint8_t rep[11];
++	uint8_t req[] = { 0x21, transport_type, 0, 0, 0, hz, hz >> 8, hz >> 16, hz >> 24 };
++	uint8_t rep[14];
+ 	unsigned int n = sizeof(rep);
+ 	if (hpm_prober_exchange(0, req, sizeof(req), rep, &n) != ERROR_OK ||
+ 			n != sizeof(rep) || rep[2] != transport_type ||
+-			buf_get_u32(rep + 7, 0, 32) != hz) {
++			buf_get_u32(rep + 10, 0, 32) != hz) {
+ 		return ERROR_FAIL;
+ 	}
+ 	memset(capabilities_known, 0, sizeof(capabilities_known));
+@@ -1106,19 +1100,19 @@
+ }
+ static int hpm_arm_access(uint8_t reg, bool ap, bool read, uint32_t *data)
+ {
+-	uint8_t req[10] = {0x29}, rep[7];
++	uint8_t req[13] = {0x02}, rep[10];
+ 	buf_set_u32(req + 1, 0, 32, configured_hz);
+ 	req[5] = (reg & 12) | (read ? 2 : 0) | (ap ? 1 : 0);
+ 	if (!read)
+-		buf_set_u32(req + 6, 0, 32, *data);
++		buf_set_u32(req + 9, 0, 32, *data);
+ 	unsigned int n = sizeof(rep);
+-	int ret = hpm_prober_exchange(0, req, read ? 6 : sizeof(req), rep, &n);
++	int ret = hpm_prober_exchange(3, req, read ? 9 : sizeof(req), rep, &n);
+ 	if (ret != ERROR_OK)
+ 		return ret;
+-	if (n != (read ? 7 : 3) || rep[2] != 1)
++	if (n != (read ? 10 : 6) || rep[2] != 1)
+ 		return ERROR_FAIL;
+ 	if (read && data)
+-		*data = buf_get_u32(rep + 3, 0, 32);
++		*data = buf_get_u32(rep + 6, 0, 32);
+ 	return ERROR_OK;
+ }
+ 
+@@ -1196,19 +1190,6 @@
+ 			bytes > arm_bulk_ram_end - address || max_payload < 16)
+ 		return ERROR_NOT_IMPLEMENTED;
+ 
+-	if (!arm_bulk_checked) {
+-		const uint8_t request[] = {0x2b, 0};
+-		uint8_t reply[7];
+-		unsigned int n = sizeof(reply);
+-		int ret = hpm_prober_exchange(0, request, sizeof(request), reply, &n);
+-		if (ret != ERROR_OK && ret != ERROR_NOT_IMPLEMENTED)
+-			return ret;
+-		arm_bulk_supported = ret == ERROR_OK && n == sizeof(reply) && reply[2] == 1;
+-		arm_bulk_checked = true;
+-	}
+-	if (!arm_bulk_supported)
+-		return ERROR_NOT_IMPLEMENTED;
+-
+ 	/* The firmware handles SWD WAITs and checks sticky status itself. */
+ 	uint32_t ctrl_stat = ap->dap->dp_ctrl_stat;
+ 	int ret = hpm_arm_dp_write(ap->dap, DP_CTRL_STAT, ctrl_stat & ~CORUNDETECT);
+@@ -1216,18 +1197,19 @@
+ 		return ERROR_FAIL;
+ 	ret = hpm_arm_ap_write(ap, ADIV5_MEM_AP_REG_CSW,
+ 			ap->csw_default | CSW_32BIT | CSW_ADDRINC_SINGLE);
+-	const size_t chunk_size = MIN(8172U, (max_payload - 12U) & ~3U);
+-	uint8_t req[HPM_MAX_PAYLOAD], reply[2];
+-	req[0] = 0x2a;
++	const size_t chunk_size = MIN(8168U, (max_payload - 12U) & ~3U);
++	uint8_t req[HPM_MAX_PAYLOAD + 1U], reply[2];
++	req[0] = 0x04;
+ 	buf_set_u32(req + 1, 0, 32, configured_hz);
+-	req[5] = ap->ap_num;
++	req[11] = ap->ap_num;
++	req[12] = 0;
+ 	while (ret == ERROR_OK && bytes) {
+ 		size_t count = MIN(bytes, chunk_size);
+-		buf_set_u32(req + 6, 0, 32, address);
+-		buf_set_u32(req + 10, 0, 16, count / 4);
+-		memcpy(req + 12, data, count);
++		buf_set_u32(req + 5, 0, 32, address);
++		buf_set_u32(req + 9, 0, 16, count / 4);
++		memcpy(req + 13, data, count);
+ 		unsigned int n = sizeof(reply);
+-		ret = hpm_prober_exchange(0, req, count + 12, reply, &n);
++		ret = hpm_prober_exchange(3, req, count + 13, reply, &n);
+ 		if (ret != ERROR_OK || n != sizeof(reply)) {
+ 			ret = ERROR_FAIL;
+ 			break;
+@@ -1254,16 +1236,16 @@
+ static int hpm_arm_attach(void)
+ {
+ 	const bool jtag = transport_is_dapdirect_jtag();
+-	uint8_t req[6] = {jtag ? 0x2d : 0x28}, rep[7];
++	uint8_t req[9] = {jtag ? 0x06 : 0x01}, rep[10];
+ 	unsigned int n = sizeof(rep);
+ 	buf_set_u32(req + 1, 0, 32, configured_hz);
+ 	req[5] = arm_bypass_ir;
+ 	arm_select = 0;
+ 	arm_select_valid = false;
+-	int ret = hpm_prober_exchange(0, req, jtag ? sizeof(req) : sizeof(req) - 1, rep, &n);
++	int ret = hpm_prober_exchange(3, req, jtag ? sizeof(req) : 5, rep, &n);
+ 	if (ret != ERROR_OK)
+ 		return ret;
+-	if (n != (jtag ? 6 : 7) || (!jtag && rep[2] != SWD_ACK_OK))
++	if (n != (jtag ? 6 : 10) || (!jtag && rep[2] != SWD_ACK_OK))
+ 		return ERROR_FAIL;
+ 	configured = true;
+ 	return ERROR_OK;
+@@ -1309,15 +1291,15 @@
+ 	.sync = hpm_arm_sync,
+ };
+ 
+-static int hpm_configure_transport(uint8_t type, uint32_t hz, bool long_frame, uint32_t *actual)
++static int hpm_configure_transport(uint8_t type, uint32_t hz, uint32_t *actual)
+ {
+-	uint8_t req[] = { 0x21, type, hz, hz >> 8, hz >> 16, hz >> 24, long_frame };
+-	uint8_t rep[11];
++	uint8_t req[] = { 0x21, type, 0, 0, 0, hz, hz >> 8, hz >> 16, hz >> 24 };
++	uint8_t rep[14];
+ 	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(0, req, type == 6 ? sizeof(req) : sizeof(req) - 1, rep, &n) != ERROR_OK ||
++	if (hpm_prober_exchange(0, req, sizeof(req), rep, &n) != ERROR_OK ||
+ 			n != sizeof(rep) || rep[2] != type)
+ 		return ERROR_FAIL;
+-	*actual = buf_get_u32(rep + 7, 0, 32);
++	*actual = buf_get_u32(rep + 10, 0, 32);
+ 	return ERROR_OK;
+ }
+ 
+@@ -1325,13 +1307,13 @@
+ {
+ 	const uint32_t sdi_hz = 8000000;
+ 	uint32_t actual;
+-	if (hpm_configure_transport(5, sdi_hz, false, &actual) != ERROR_OK || actual != sdi_hz)
++	if (hpm_configure_transport(5, sdi_hz, &actual) != ERROR_OK || actual != sdi_hz)
+ 		return ERROR_FAIL;
+ 
+-	const uint8_t cpbr[] = { 0x32, 0x7c };
++	const uint8_t cpbr[] = { 0x01, 0x7c };
+ 	uint8_t rep[6];
+ 	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(1, cpbr, sizeof(cpbr), rep, &n) != ERROR_OK || n != sizeof(rep))
++	if (hpm_prober_exchange(4, cpbr, sizeof(cpbr), rep, &n) != ERROR_OK || n != sizeof(rep))
+ 		return ERROR_FAIL;
+ 	if ((buf_get_u32(rep + 2, 0, 32) & 0xffff8401U) != 0x11538401U) {
+ 		LOG_ERROR("hpm_probex: the SDI target did not report dual-wire support");
+@@ -1339,13 +1321,13 @@
+ 	}
+ 
+ 	/* Keep both writes in order and configure RVSWD before releasing this USB session. */
+-	const uint8_t shadow[] = { 0x33, 0x7e, 0x01, 0x04 };
+-	const uint8_t commit[] = { 0x33, 0x7d, 0x03, 0x84 };
++	const uint8_t shadow[] = { 0x02, 0x7e, 0x01, 0x04 };
++	const uint8_t commit[] = { 0x02, 0x7d, 0x03, 0x84 };
+ 	n = sizeof(rep);
+-	if (hpm_prober_exchange(1, shadow, sizeof(shadow), rep, &n) != ERROR_OK || n != 2)
++	if (hpm_prober_exchange(4, shadow, sizeof(shadow), rep, &n) != ERROR_OK || n != 2)
+ 		return ERROR_FAIL;
+ 	n = sizeof(rep);
+-	if (hpm_prober_exchange(1, commit, sizeof(commit), rep, &n) != ERROR_OK || n != 2)
++	if (hpm_prober_exchange(4, commit, sizeof(commit), rep, &n) != ERROR_OK || n != 2)
+ 		return ERROR_FAIL;
+ 
+ 	wch_switched_from_sdi = true;
+@@ -1371,7 +1353,7 @@
+ 		return ERROR_FAIL;
+ 
+ 	uint32_t got;
+-	if (hpm_configure_transport(transport_type, hz, wch_long_frame, &got) != ERROR_OK) {
++	if (hpm_configure_transport(transport_type, hz, &got) != ERROR_OK) {
+ 		if (wch_switched_from_sdi)
+ 			LOG_ERROR("hpm_probex: RVSWD attach failed after switching the target from SDI");
+ 		return ERROR_FAIL;
+@@ -1421,21 +1403,6 @@
+ 		LOG_INFO("hpm_probex: %s sequence clocks unavailable", transport);
+ }
+ 
+-static void hpm_query_sequence_clocks(const uint8_t *legacy_info)
+-{
+-	const uint8_t request[] = { 1, 1 };
+-	uint8_t info[HPM_JTAG_INFO_BYTES + 2U * HPM_SEQUENCE_CLOCK_BITMAP_BYTES];
+-	unsigned int size = sizeof(info);
+-	if (hpm_prober_exchange(2, request, sizeof(request), info, &size) != ERROR_OK ||
+-			size != sizeof(info) || memcmp(info, legacy_info, HPM_JTAG_INFO_BYTES) != 0) {
+-		LOG_WARNING("hpm_probex: could not read the advertised sequence clock settings");
+-		return;
+-	}
+-	hpm_log_sequence_clocks("JTAG", info + HPM_JTAG_INFO_BYTES);
+-	hpm_log_sequence_clocks("cJTAG TCKC",
+-			info + HPM_JTAG_INFO_BYTES + HPM_SEQUENCE_CLOCK_BITMAP_BYTES);
+-}
+-
+ static int hpm_init(void)
+ {
+ 	bitbang_interface = raw_mode ? &hpm_raw_bitbang : NULL;
+@@ -1456,8 +1423,6 @@
+ 	static const uint16_t pids[] = { 0x8003, 0xe001, 0 };
+ 	failure = 0;
+ 	wch_switched_from_sdi = false;
+-	arm_bulk_checked = false;
+-	arm_bulk_supported = false;
+ 	configured = false;
+ 	configured_hz = 0;
+ 	memset(capabilities_known, 0, sizeof(capabilities_known));
+@@ -1504,11 +1469,11 @@
+ 		goto release;
+ 	}
+ 	if (raw_mode) {
+-		uint8_t req = 1, info[16];
++		uint8_t req = 1, info[HPM_JTAG_INFO_BYTES + 2U * HPM_SEQUENCE_CLOCK_BITMAP_BYTES];
+ 		bool raw_cjtag_supported = false;
+ 		n = sizeof(info);
+ 		if (hpm_prober_exchange(2, &req, 1, info, &n) == ERROR_OK &&
+-				n >= HPM_JTAG_INFO_BYTES && info[2] == 1) {
++				n == sizeof(info) && info[2] == 1) {
+ 			unsigned int max_cycles = buf_get_u32(info + 4, 0, 16);
+ 			uint32_t features = buf_get_u32(info + 6, 0, 32);
+ 			raw_cjtag_supported = features & (1U << 3);
+@@ -1521,8 +1486,11 @@
+ 			/* Earlier experimental firmware advertised DR41 for only some clocks. */
+ 			dr41_batch_supported = info[3] >= HPM_JTAG_DR41_ALL_CLOCKS_MINOR &&
+ 				(features & HPM_JTAG_CAP_DR41_BATCH) != 0;
+-			if (features & HPM_JTAG_CAP_SEQUENCE_FREQUENCIES)
+-				hpm_query_sequence_clocks(info);
++			if (features & HPM_JTAG_CAP_SEQUENCE_FREQUENCIES) {
++				hpm_log_sequence_clocks("JTAG", info + HPM_JTAG_INFO_BYTES);
++				hpm_log_sequence_clocks("cJTAG TCKC",
++						info + HPM_JTAG_INFO_BYTES + HPM_SEQUENCE_CLOCK_BITMAP_BYTES);
++			}
+ 		}
+ 		if (transport_type == 2 && !raw_cjtag_supported) {
+ 			LOG_ERROR("hpm_probex: firmware does not support raw cJTAG cycles");
+@@ -1633,10 +1601,9 @@
+ 		transport_type = 2;
+ 	} else if (!strcmp(CMD_ARGV[0], "wch-sdi")) {
+ 		transport_type = 5;
+-	} else if (!strcmp(CMD_ARGV[0], "wch-rvswd") || !strcmp(CMD_ARGV[0], "wch-rvswd-long") ||
++	} else if (!strcmp(CMD_ARGV[0], "wch-rvswd") ||
+ 			!strcmp(CMD_ARGV[0], "wch-rvswd-from-sdi")) {
+ 		transport_type = 6;
+-		wch_long_frame = !strcmp(CMD_ARGV[0], "wch-rvswd-long");
+ 	} else {
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
+@@ -1728,7 +1695,7 @@
+ 	  .help = "Query or enable probe-side memory offloads", .usage = "[sba|progbuf|abstract [on|off]]" },
+ 	{ .name = "transport", .handler = hpm_transport_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Select JTAG, cJTAG, or a WCH direct transport",
+-	  .usage = "jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long|wch-rvswd-from-sdi" },
++	  .usage = "jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-from-sdi" },
+ 	{ .name = "mode", .handler = hpm_mode_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Force raw JTAG scans or use direct probe operations", .usage = "raw|direct" },
+ 	{ .name = "arm_bypass_ir", .handler = hpm_arm_bypass_ir_command, .mode = COMMAND_CONFIG,
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2660,14 +2660,13 @@
+ adapter speed 1000
+ @end example
+ 
+-@deffn {Config Command} {hpm_probex transport} jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long|wch-rvswd-from-sdi
++@deffn {Config Command} {hpm_probex transport} jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-from-sdi
+ Select the physical transport. The default is @option{jtag}.
+ WCH transports require direct mode and one logical TAP without an expected
+ IDCODE. Use @option{wch-rvswd-from-sdi} for a dual-wire target that starts in
+ SDI. OpenOCD connects at an 8 MHz SDI reference, switches to short-frame RVSWD
+ and applies @command{adapter speed} within the same USB session. On clean
+-shutdown, OpenOCD switches the target back to SDI. Use @option{wch-rvswd} or
+-@option{wch-rvswd-long} to attach to an already switched target.
++shutdown, OpenOCD switches the target back to SDI. Use @option{wch-rvswd} to attach to an already switched target.
+ @end deffn
+ 
+ @deffn {Config Command} {hpm_probex mode} direct|raw

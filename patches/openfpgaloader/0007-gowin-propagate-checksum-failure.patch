@@ -1,0 +1,28 @@
+diff --git a/src/gowin.cpp b/src/gowin.cpp
+index 55dcda7..6d4fa12 100644
+--- a/src/gowin.cpp
++++ b/src/gowin.cpp
+@@ -445,9 +445,7 @@ void Gowin::checkCRC()
+ 	} catch (std::exception &e) {}
+ 	char mess[256];
+ 	snprintf(mess, 256, "Read: 0x%08x checksum: 0x%04x\n", ucode, checksum);
+-	printError("CRC check : FAIL");
+-	printError(mess);
+-	return;
++	throw std::runtime_error(std::string("CRC check failed. ") + mess);
+ success:
+ 	printSuccess("CRC check: Success");
+ 	return;
+diff --git a/src/gowin.hpp b/src/gowin.hpp
+index 847d99c..1ee6037 100644
+--- a/src/gowin.hpp
++++ b/src/gowin.hpp
+@@ -146,7 +146,7 @@ class Gowin: public Device, FlashInterface {
+ 		bool is_gw1n9;
+ 		bool is_gw2a;
+ 		bool is_gw5a;
+-		bool skip_checksum;   /**< bypass checksum verification (GW2A) */
++		bool skip_checksum = false;   /**< bypass checksum verification (GW2A) */
+ 		bool _external_flash; /**< select between int or ext flash */
+ 		uint8_t _spi_sck;     /**< clk signal offset in bscan SPI */
+ 		uint8_t _spi_cs;      /**< cs signal offset in bscan SPI */

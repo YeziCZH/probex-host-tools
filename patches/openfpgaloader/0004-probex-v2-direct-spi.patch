@@ -1,0 +1,676 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f12adb8..14009f1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -553,4 +553,4 @@ endif()
+ if (ENABLE_PROBEX)
+-list(APPEND OPENFPGALOADER_SOURCE src/probexJtag.cpp)
+-list(APPEND OPENFPGALOADER_HEADERS src/probexJtag.hpp)
++list(APPEND OPENFPGALOADER_SOURCE src/probexJtag.cpp src/probexUsb.cpp src/probexSpi.cpp)
++list(APPEND OPENFPGALOADER_HEADERS src/probexJtag.hpp src/probexUsb.hpp src/probexSpi.hpp)
+ add_definitions(-DENABLE_PROBEX=1)
+diff --git a/src/main.cpp b/src/main.cpp
+index bec797d..12a2e9e 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -58,2 +58,5 @@
+ #include "spiFlash.hpp"
++#ifdef ENABLE_PROBEX
++#include "probexSpi.hpp"
++#endif
+ #include "rawParser.hpp"
+@@ -139,3 +142,3 @@ int run_xvc_server(const struct arguments &args, const cable_t &cable,
+ 
+-#ifdef USE_LIBFTDI
++#if defined(USE_LIBFTDI) || defined(ENABLE_PROBEX)
+ int spi_comm(struct arguments args, const cable_t &cable,
+@@ -306,3 +309,3 @@ int main(int argc, char **argv)
+ 	if (args.spi || (board && board->mode == COMM_SPI)) {
+-#ifdef USE_LIBFTDI
++#if defined(USE_LIBFTDI) || defined(ENABLE_PROBEX)
+ 		return spi_comm(args, cable, &pins_config, board);
+@@ -722,3 +725,37 @@ int run_xvc_server(const struct arguments &args, const cable_t &cable,
+ 
+-#ifdef USE_LIBFTDI
++#if defined(USE_LIBFTDI) || defined(ENABLE_PROBEX)
++static int direct_spi_flash(const struct arguments &args, FlashInterface &spi, int read_burst)
++{
++	SPIFlash flash(&spi, args.unprotect_flash, args.verbose);
++	flash.display_status_reg();
++	if (args.detect || args.detect_flash)
++		return EXIT_SUCCESS;
++
++	if (args.prg_type == Device::RD_FLASH) {
++		if (args.file_size == 0) {
++			printError("Error: 0 size for dump");
++			return EXIT_FAILURE;
++		}
++		if (!flash.dump(args.bit_file, args.offset, args.file_size, read_burst))
++			return EXIT_FAILURE;
++	} else if (!args.bit_file.empty() || !args.file_type.empty()) {
++		RawParser bit(args.bit_file, false);
++		if (bit.parse() == EXIT_FAILURE)
++			return EXIT_FAILURE;
++		const auto length = bit.getLength() / 8;
++		if (flash.erase_and_prog(args.offset, bit.getData(), length) != 0)
++			return EXIT_FAILURE;
++		if (args.verify && !flash.verify(args.offset, bit.getData(), length, read_burst))
++			return EXIT_FAILURE;
++	}
++
++	if (args.unprotect_flash && args.bit_file.empty() && flash.disable_protection() != 0)
++		return EXIT_FAILURE;
++	if (args.bulk_erase_flash && args.bit_file.empty() && flash.bulk_erase() != 0)
++		return EXIT_FAILURE;
++	if (args.protect_flash && flash.enable_protection(args.protect_flash) != 0)
++		return EXIT_FAILURE;
++	return EXIT_SUCCESS;
++}
++
+ int spi_comm(struct arguments args, const cable_t &cable,
+@@ -726,2 +763,19 @@ int spi_comm(struct arguments args, const cable_t &cable,
+ {
++#ifdef ENABLE_PROBEX
++	if (cable.type == MODE_PROBEX) {
++		if (args.pin_config || (board && (board->manufacturer != "none" || board->reset_pin)) ||
++		    args.prg_type == Device::WR_SRAM || args.enable_quad || args.disable_quad) {
++			printError("ProbeX: direct SPI uses fixed pins and a directly accessible single-lane SPI NOR");
++			return EXIT_FAILURE;
++		}
++		try {
++			ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num);
++			return direct_spi_flash(args, spi, 64 * 1024);
++		} catch (const std::exception &e) {
++			printError(e.what());
++			return EXIT_FAILURE;
++		}
++	}
++#endif
++#ifdef USE_LIBFTDI
+ 	/* if no instruction from user -> select flash mode */
+@@ -824,3 +878,2 @@ int spi_comm(struct arguments args, const cable_t &cable,
+ 	} else {
+-		RawParser *bit = NULL;
+ 		if (board && board->reset_pin) {
+@@ -829,55 +882,9 @@ int spi_comm(struct arguments args, const cable_t &cable,
+ 		}
+-
+-		SPIFlash flash((FlashInterface *)spi, args.unprotect_flash, args.verbose);
+-		flash.display_status_reg();
+-
+-		if (args.prg_type != Device::RD_FLASH &&
+-				(!args.bit_file.empty() || !args.file_type.empty())) {
+-			printInfo("Open file " + args.bit_file + " ", false);
+-			try {
+-				bit = new RawParser(args.bit_file, false);
+-				printSuccess("DONE");
+-			} catch (std::exception &e) {
+-				printError("FAIL: unable to open '" + args.bit_file + "': " + std::string(e.what()));
+-				delete spi;
+-				return EXIT_FAILURE;
+-			}
+-
+-			printInfo("Parse file ", false);
+-			if (bit->parse() == EXIT_FAILURE) {
+-				printError("FAIL: unable to parse '" + args.bit_file + "'");
+-				delete bit;
+-				delete spi;
+-				return EXIT_FAILURE;
+-			} else {
+-				printSuccess("DONE");
+-			}
+-
+-			try {
+-				flash.erase_and_prog(args.offset, bit->getData(), bit->getLength()/8);
+-			} catch (std::exception &e) {
+-				printError("FAIL: " + std::string(e.what()));
+-			}
+-
+-			if (args.verify)
+-				flash.verify(args.offset, bit->getData(), bit->getLength() / 8);
+-
+-			delete bit;
+-		} else if (args.prg_type == Device::RD_FLASH) {
+-			if (args.file_size == 0)
+-				printError("Error: 0 size for dump");
+-			else
+-				flash.dump(args.bit_file, args.offset, args.file_size);
++		try {
++			spi_ret = direct_spi_flash(args, *(FlashInterface *)spi, 0);
++		} catch (const std::exception &e) {
++			printError(e.what());
++			spi_ret = EXIT_FAILURE;
+ 		}
+ 
+-		if (args.unprotect_flash && args.bit_file.empty())
+-			if (!flash.disable_protection())
+-				spi_ret = EXIT_FAILURE;
+-		if (args.bulk_erase_flash && args.bit_file.empty())
+-			if (!flash.bulk_erase())
+-				spi_ret = EXIT_FAILURE;
+-		if (args.protect_flash)
+-			if (!flash.enable_protection(args.protect_flash))
+-				spi_ret = EXIT_FAILURE;
+-
+ 		if (board && board->reset_pin)
+@@ -889,2 +896,6 @@ int spi_comm(struct arguments args, const cable_t &cable,
+ 	return spi_ret;
++#else
++	printError("SPI Flash Direct access: cable unsupported by this build");
++	return EXIT_FAILURE;
++#endif
+ }
+@@ -1038,3 +1049,3 @@ int parse_opt(int argc, char **argv, struct arguments *args,
+ 				cxxopts::value<bool>(args->skip_reset))
+-			("spi",   "SPI mode (only for FTDI in serial mode)",
++			("spi",   "Direct SPI mode (FTDI or ProbeX)",
+ 				cxxopts::value<bool>(args->spi))
+diff --git a/src/probexJtag.cpp b/src/probexJtag.cpp
+index 09750ad..c9e76d8 100644
+--- a/src/probexJtag.cpp
++++ b/src/probexJtag.cpp
+@@ -4,3 +4,2 @@
+ #include <algorithm>
+-#include <array>
+ #include <cstring>
+@@ -11,7 +10,2 @@ constexpr uint8_t control = 0;
+ constexpr uint8_t raw_jtag = 2;
+-constexpr unsigned max_payload = 8180;
+-constexpr unsigned frame_header = 8;
+-constexpr uint8_t out_ep = 0x02;
+-constexpr uint8_t in_ep = 0x81;
+-constexpr int timeout_ms = 5000;
+ 
+@@ -26,3 +20,2 @@ uint32_t load32(const uint8_t *bytes)
+ }
+-
+ constexpr uint8_t spread[] = {
+@@ -34,19 +27,4 @@ constexpr uint8_t spread[] = {
+ ProbeXJtag::ProbeXJtag(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial)
+-	: libusb_ll(0, 0, verbose)
++	: ProbeXUsb(verbose, cable, serial)
+ {
+-	if ((cable.bus_addr == 0) != (cable.device_addr == 0))
+-		throw std::runtime_error("ProbeX: specify both USB bus and device address");
+-	const int found = get_devices_list(cable.vid, cable.pid, cable.bus_addr, cable.device_addr, serial, false);
+-	if (found != 1)
+-		throw std::runtime_error(found > 1 ? "ProbeX: select a USB device" : "ProbeX: USB device not found");
+-
+-	auto *device = usb_dev_list().front();
+-	if (libusb_open(device, &_dev_handle) != 0 || libusb_claim_interface(_dev_handle, 0) != 0)
+-		throw std::runtime_error("ProbeX: cannot open or claim USB interface 0");
+-
+-	const int packet_size = libusb_get_max_packet_size(device, out_ep);
+-	if (packet_size <= 0)
+-		throw std::runtime_error("ProbeX: cannot read USB OUT packet size");
+-	_packet_size = packet_size;
+-
+ 	const auto hello = command(control, {1, 2, 2, 0, 0xf4, 0x1f}, 15);
+@@ -83,3 +61,3 @@ ProbeXJtag::~ProbeXJtag()
+ {
+-	if (_healthy) {
++	if (healthy()) {
+ 		try {
+@@ -90,3 +68,2 @@ ProbeXJtag::~ProbeXJtag()
+ 	}
+-	libusb_release_interface(_dev_handle, 0);
+ }
+@@ -111,63 +88,2 @@ int ProbeXJtag::setClkFreq(uint32_t hz)
+ 
+-void ProbeXJtag::send(uint8_t tunnel, const Bytes &payload)
+-{
+-	if (payload.empty() || payload.size() - 1 > max_payload || _tags.size() >= 2)
+-		throw std::runtime_error("ProbeX: invalid request or full USB request queue");
+-	if (++_tag == 0)
+-		_tag = 1;
+-	const auto size = payload.size() - 1;
+-	Bytes packet{tunnel, 0, uint8_t(_tag), uint8_t(_tag >> 8),
+-		uint8_t(size), uint8_t(size >> 8), payload[0], 0};
+-	packet.insert(packet.end(), payload.begin() + 1, payload.end());
+-	int sent = 0;
+-	if (!_healthy || !bulk_write(out_ep, packet.data(), packet.size(), &sent, timeout_ms) ||
+-	    size_t(sent) != packet.size() ||
+-	    (packet.size() % _packet_size == 0 &&
+-	     (!bulk_write(out_ep, packet.data(), 0, &sent, timeout_ms) || sent != 0))) {
+-		_healthy = false;
+-		throw std::runtime_error("ProbeX: USB OUT failed");
+-	}
+-	_tags.push_back(_tag);
+-}
+-
+-ProbeXJtag::Bytes ProbeXJtag::receive(uint8_t tunnel, uint8_t opcode)
+-{
+-	const auto read = [this]() {
+-		std::array<uint8_t, max_payload + frame_header> buffer;
+-		int count = 0;
+-		if (!bulk_read(in_ep, buffer.data(), buffer.size(), &count, timeout_ms) || count <= 0) {
+-			_healthy = false;
+-			throw std::runtime_error("ProbeX: USB IN failed");
+-		}
+-		_pending.insert(_pending.end(), buffer.begin(), buffer.begin() + count);
+-	};
+-	while (_pending.size() < frame_header)
+-		read();
+-	const unsigned size = load16(&_pending[4]);
+-	const uint8_t status = _pending[7];
+-	if (_tags.empty() || load16(&_pending[2]) != _tags.front() ||
+-	    _pending[0] != tunnel || _pending[6] != opcode || status > 0x0f ||
+-	    _pending[1] != (status ? 5 : 1) || size > max_payload) {
+-		_healthy = false;
+-		throw std::runtime_error("ProbeX: invalid V2 USB reply header");
+-	}
+-	while (_pending.size() < frame_header + size)
+-		read();
+-	Bytes reply{opcode, status};
+-	reply.insert(reply.end(), _pending.begin() + frame_header, _pending.begin() + frame_header + size);
+-	_pending.erase(_pending.begin(), _pending.begin() + frame_header + size);
+-	_tags.pop_front();
+-	return reply;
+-}
+-
+-ProbeXJtag::Bytes ProbeXJtag::command(uint8_t tunnel, const Bytes &payload, size_t reply_size)
+-{
+-	send(tunnel, payload);
+-	auto reply = receive(tunnel, payload[0]);
+-	if (reply.size() != reply_size || reply[1] != 0)
+-		throw std::runtime_error("ProbeX: command " + std::to_string(payload[0]) +
+-					 " failed with status " + std::to_string(reply[1]));
+-	return reply;
+-}
+-
+ void ProbeXJtag::shift(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len,
+diff --git a/src/probexJtag.hpp b/src/probexJtag.hpp
+index 575e675..f4deef6 100644
+--- a/src/probexJtag.hpp
++++ b/src/probexJtag.hpp
+@@ -5,6 +5,5 @@
+ #include "jtagInterface.hpp"
+-#include <deque>
+-#include "libusb_ll.hpp"
++#include "probexUsb.hpp"
+ 
+-class ProbeXJtag : public JtagInterface, private libusb_ll {
++class ProbeXJtag : public JtagInterface, private ProbeXUsb {
+  public:
+@@ -24,7 +23,2 @@ class ProbeXJtag : public JtagInterface, private libusb_ll {
+  private:
+-	using Bytes = std::vector<uint8_t>;
+-
+-	void send(uint8_t tunnel, const Bytes &payload);
+-	Bytes receive(uint8_t tunnel, uint8_t opcode);
+-	Bytes command(uint8_t tunnel, const Bytes &payload, size_t reply_size);
+ 	void shift(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len,
+@@ -32,10 +26,5 @@ class ProbeXJtag : public JtagInterface, private libusb_ll {
+ 
+-	Bytes _pending;
+-	std::deque<uint16_t> _tags;
+-	uint16_t _tag = 0;
+ 	std::vector<uint32_t> _rates;
+-	unsigned _packet_size = 0;
+ 	uint32_t _chunk_bits = 0;
+ 	bool _scanned = false;
+-	bool _healthy = true;
+ };
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+new file mode 100644
+index 0000000..75a61d4
+--- /dev/null
++++ b/src/probexSpi.cpp
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "probexSpi.hpp"
++
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++#include <stdexcept>
++
++namespace {
++constexpr uint8_t spi = 0x11;
++constexpr uint8_t get_caps = 0x01;
++constexpr uint8_t open_config = 0x02;
++constexpr uint8_t close_spi = 0x03;
++constexpr uint8_t shift_bytes = 0x10;
++constexpr uint8_t begin = 0x01;
++constexpr uint8_t end = 0x02;
++constexpr uint8_t duplex = 0x08;
++constexpr unsigned transfer_header = 4; // V2 body prefix, excluding opcode.
++}
++
++ProbeXSpi::ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial)
++	: ProbeXUsb(verbose, cable, serial)
++{
++	const auto hello = command(0, {1, 2, 2, 0, 0xf4, 0x1f}, 15);
++	if (hello[2] != 2)
++		throw std::runtime_error("ProbeX: USB protocol V2 required");
++	const unsigned request_limit = std::min(max_payload, probexLoad16(&hello[5]));
++
++	send(0, {2}); // ENUM_TUNNELS
++	const auto tunnels = receive(0, 2);
++	if (tunnels[1] || tunnels.size() < 3 || tunnels.size() != 3U + 3U * tunnels[2])
++		throw std::runtime_error("ProbeX: invalid tunnel enumeration");
++	bool available = false;
++	for (size_t i = 3; i < tunnels.size(); i += 3)
++		available |= tunnels[i] == spi && tunnels[i + 1] == 1;
++	if (!available)
++		throw std::runtime_error("ProbeX: firmware does not advertise V2 SPI (0x11)");
++
++	const auto caps = command(spi, {get_caps}, 18);
++	const unsigned min_hz = probexLoad32(&caps[6]);
++	const unsigned max_hz = probexLoad32(&caps[10]);
++	if (request_limit <= transfer_header || caps[2] == 0 || !(caps[3] & 1) ||
++	    (caps[4] & 0x07) != 0x07 || !min_hz || max_hz < min_hz)
++		throw std::runtime_error("ProbeX: invalid SPI capabilities");
++	_max_tx = std::min(request_limit - transfer_header, probexLoad16(&caps[14]));
++	_max_rx = std::min(max_payload, probexLoad16(&caps[16]));
++	if (_max_tx < 2 || _max_rx < 2)
++		throw std::runtime_error("ProbeX: SPI frame limits are too small");
++
++	hz = std::min(hz ? hz : 1000000U, max_hz);
++	if (hz < min_hz)
++		throw std::runtime_error("ProbeX: requested SPI clock below the supported minimum");
++	const auto opened = command(spi, {open_config, uint8_t(hz), uint8_t(hz >> 8),
++					uint8_t(hz >> 16), uint8_t(hz >> 24), 0}, 6);
++	const uint32_t actual_hz = probexLoad32(&opened[2]);
++	if (!actual_hz || actual_hz > hz) {
++		command(spi, {close_spi}, 2);
++		throw std::runtime_error("ProbeX: invalid SPI clock response");
++	}
++	_open = true;
++}
++
++ProbeXSpi::~ProbeXSpi()
++{
++	if (_open && healthy()) {
++		try {
++			command(spi, {close_spi}, 2);
++		} catch (...) {
++			// Preserve the original failure while unwinding.
++		}
++	}
++}
++
++void ProbeXSpi::transfer(const uint8_t *command_byte, const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	if (!_open)
++		throw std::runtime_error("ProbeX: SPI session closed");
++	if (!command_byte && len == 0)
++		return;
++
++	struct OnWire {
++		uint32_t offset;
++		unsigned count;
++		unsigned discard;
++	};
++	std::deque<OnWire> outstanding;
++	uint32_t sent = 0;
++	bool first = true;
++	bool failed = false;
++	unsigned failure_status = 0;
++	const bool write_data = tx != nullptr || rx == nullptr;
++	const bool full_duplex = tx != nullptr && rx != nullptr && len != 0;
++
++	const auto enqueue = [&]() {
++		const unsigned prefix = first && command_byte ? 1 : 0;
++		const unsigned tx_room = write_data ? _max_tx - prefix : len;
++		const unsigned prefix_rx = full_duplex ? prefix : 0;
++		const unsigned rx_room = rx ? _max_rx - prefix_rx : len;
++		const unsigned count = std::min({len - sent, tx_room, rx_room});
++		const unsigned rx_count = rx ? count + prefix_rx : 0;
++		const uint8_t flags = (first ? begin : 0) | (sent + count == len ? end : 0)
++				     | (full_duplex ? duplex : 0);
++		Bytes payload{shift_bytes, flags, 0, uint8_t(rx_count), uint8_t(rx_count >> 8)};
++		if (prefix)
++			payload.push_back(*command_byte);
++		if (tx)
++			payload.insert(payload.end(), tx + sent, tx + sent + count);
++		else if (write_data)
++			payload.insert(payload.end(), count, 0xff);
++		send(spi, payload);
++		outstanding.push_back({sent, rx ? count : 0, prefix_rx});
++		sent += count;
++		first = false;
++	};
++
++	while (!outstanding.empty() || (!failed && (first || sent < len))) {
++		while (!failed && outstanding.size() < request_depth && (first || sent < len))
++			enqueue();
++		const auto chunk = outstanding.front();
++		const auto reply = receive(spi, shift_bytes);
++		outstanding.pop_front();
++		if (reply[1] || reply.size() != 2U + chunk.count + chunk.discard) {
++			if (!failed)
++				failure_status = reply[1];
++			failed = true;
++		} else if (!failed && chunk.count) {
++			std::memcpy(rx + chunk.offset, reply.data() + 2U + chunk.discard, chunk.count);
++		}
++	}
++	if (failed) {
++		// Drain the other queued reply before releasing the shared pads.
++		_open = false;
++		try {
++			command(spi, {close_spi}, 2);
++		} catch (...) {
++			// Keep the first transfer error.
++		}
++		if (failure_status)
++			throw std::runtime_error("ProbeX: SPI transfer failed with status " + std::to_string(failure_status));
++		throw std::runtime_error("ProbeX: invalid SPI transfer response length");
++	}
++}
++
++int ProbeXSpi::spi_put(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	transfer(&cmd, tx, rx, len);
++	return 0;
++}
++
++int ProbeXSpi::spi_put(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	transfer(nullptr, tx, rx, len);
++	return 0;
++}
++
++int ProbeXSpi::spi_wait(uint8_t cmd, uint8_t mask, uint8_t cond, uint32_t timeout, bool)
++{
++	for (uint32_t count = 0; count < timeout; ++count) {
++		uint8_t status;
++		spi_put(cmd, nullptr, &status, 1);
++		if ((status & mask) == cond)
++			return 0;
++	}
++	return -ETIME;
++}
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+new file mode 100644
+index 0000000..ec2912f
+--- /dev/null
++++ b/src/probexSpi.hpp
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef SRC_PROBEXSPI_HPP_
++#define SRC_PROBEXSPI_HPP_
++
++#include "flashInterface.hpp"
++#include "probexUsb.hpp"
++
++class ProbeXSpi : public FlashInterface, private ProbeXUsb {
++ public:
++	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial);
++	~ProbeXSpi() override;
++
++	int spi_put(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len) override;
++	int spi_put(const uint8_t *tx, uint8_t *rx, uint32_t len) override;
++	int spi_wait(uint8_t cmd, uint8_t mask, uint8_t cond, uint32_t timeout, bool verbose = false) override;
++
++ private:
++	void transfer(const uint8_t *command_byte, const uint8_t *tx, uint8_t *rx, uint32_t len);
++
++	unsigned _max_tx = 0;
++	unsigned _max_rx = 0;
++	bool _open = false;
++};
++
++#endif  // SRC_PROBEXSPI_HPP_
+diff --git a/src/probexUsb.cpp b/src/probexUsb.cpp
+new file mode 100644
+index 0000000..8ecd01a
+--- /dev/null
++++ b/src/probexUsb.cpp
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "probexUsb.hpp"
++
++#include <algorithm>
++#include <array>
++#include <stdexcept>
++
++namespace {
++constexpr unsigned frame_header = 8;
++constexpr uint8_t out_ep = 0x02;
++constexpr uint8_t in_ep = 0x81;
++constexpr int timeout_ms = 5000;
++}
++
++ProbeXUsb::ProbeXUsb(int8_t verbose, const cable_t &cable, const std::string &serial)
++	: libusb_ll(0, 0, verbose)
++{
++	if ((cable.bus_addr == 0) != (cable.device_addr == 0))
++		throw std::runtime_error("ProbeX: specify both USB bus and device address");
++	const int found = get_devices_list(cable.vid, cable.pid, cable.bus_addr, cable.device_addr, serial, false);
++	if (found != 1)
++		throw std::runtime_error(found > 1 ? "ProbeX: select a USB device" : "ProbeX: USB device not found");
++
++	auto *device = usb_dev_list().front();
++	if (libusb_open(device, &_dev_handle) != 0 || libusb_claim_interface(_dev_handle, 0) != 0)
++		throw std::runtime_error("ProbeX: cannot open or claim USB interface 0");
++
++	const int packet_size = libusb_get_max_packet_size(device, out_ep);
++	if (packet_size <= 0)
++		throw std::runtime_error("ProbeX: cannot read USB OUT packet size");
++	_packet_size = packet_size;
++}
++
++ProbeXUsb::~ProbeXUsb()
++{
++	libusb_release_interface(_dev_handle, 0);
++}
++
++void ProbeXUsb::send(uint8_t tunnel, const Bytes &payload)
++{
++	if (payload.empty() || payload.size() - 1 > max_payload || _tags.size() >= request_depth)
++		throw std::runtime_error("ProbeX: invalid request or full USB request queue");
++	if (++_tag == 0)
++		_tag = 1;
++	const auto size = payload.size() - 1;
++	Bytes packet{tunnel, 0, uint8_t(_tag), uint8_t(_tag >> 8),
++		uint8_t(size), uint8_t(size >> 8), payload[0], 0};
++	packet.insert(packet.end(), payload.begin() + 1, payload.end());
++	int sent = 0;
++	if (!_healthy || !bulk_write(out_ep, packet.data(), packet.size(), &sent, timeout_ms) ||
++	    size_t(sent) != packet.size() ||
++	    (packet.size() % _packet_size == 0 &&
++	     (!bulk_write(out_ep, packet.data(), 0, &sent, timeout_ms) || sent != 0))) {
++		_healthy = false;
++		throw std::runtime_error("ProbeX: USB OUT failed");
++	}
++	_tags.push_back(_tag);
++}
++
++ProbeXUsb::Bytes ProbeXUsb::receive(uint8_t tunnel, uint8_t opcode)
++{
++	const auto read = [this]() {
++		std::array<uint8_t, max_payload + frame_header> buffer;
++		int count = 0;
++		if (!bulk_read(in_ep, buffer.data(), buffer.size(), &count, timeout_ms) || count <= 0) {
++			_healthy = false;
++			throw std::runtime_error("ProbeX: USB IN failed");
++		}
++		_pending.insert(_pending.end(), buffer.begin(), buffer.begin() + count);
++	};
++	while (_pending.size() < frame_header)
++		read();
++	const unsigned size = probexLoad16(&_pending[4]);
++	const uint8_t status = _pending[7];
++	if (_tags.empty() || probexLoad16(&_pending[2]) != _tags.front() ||
++	    _pending[0] != tunnel || _pending[6] != opcode || status > 0x0f ||
++	    _pending[1] != (status ? 5 : 1) || size > max_payload) {
++		_healthy = false;
++		throw std::runtime_error("ProbeX: invalid V2 USB reply header");
++	}
++	while (_pending.size() < frame_header + size)
++		read();
++	Bytes reply{opcode, status};
++	reply.insert(reply.end(), _pending.begin() + frame_header, _pending.begin() + frame_header + size);
++	_pending.erase(_pending.begin(), _pending.begin() + frame_header + size);
++	_tags.pop_front();
++	return reply;
++}
++
++ProbeXUsb::Bytes ProbeXUsb::command(uint8_t tunnel, const Bytes &payload, size_t reply_size)
++{
++	send(tunnel, payload);
++	auto reply = receive(tunnel, payload[0]);
++	if (reply.size() != reply_size || reply[1] != 0)
++		throw std::runtime_error("ProbeX: tunnel " + std::to_string(tunnel) +
++					 " opcode " + std::to_string(payload[0]) +
++					 " failed with status " + std::to_string(reply[1]));
++	return reply;
++}
+diff --git a/src/probexUsb.hpp b/src/probexUsb.hpp
+new file mode 100644
+index 0000000..2b12a6d
+--- /dev/null
++++ b/src/probexUsb.hpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef SRC_PROBEXUSB_HPP_
++#define SRC_PROBEXUSB_HPP_
++
++#include <deque>
++
++#include "libusb_ll.hpp"
++
++inline unsigned probexLoad16(const uint8_t *bytes)
++{
++	return unsigned(bytes[0]) | (unsigned(bytes[1]) << 8);
++}
++
++inline uint32_t probexLoad32(const uint8_t *bytes)
++{
++	return probexLoad16(bytes) | (uint32_t(probexLoad16(bytes + 2)) << 16);
++}
++
++class ProbeXUsb : private libusb_ll {
++ protected:
++	using Bytes = std::vector<uint8_t>;
++	static constexpr unsigned max_payload = 8180;
++	static constexpr size_t request_depth = 2;
++
++	ProbeXUsb(int8_t verbose, const cable_t &cable, const std::string &serial);
++	~ProbeXUsb();
++
++	void send(uint8_t tunnel, const Bytes &payload);
++	Bytes receive(uint8_t tunnel, uint8_t opcode);
++	Bytes command(uint8_t tunnel, const Bytes &payload, size_t reply_size);
++	bool healthy() const { return _healthy; }
++
++ private:
++	Bytes _pending;
++	std::deque<uint16_t> _tags;
++	uint16_t _tag = 0;
++	unsigned _packet_size = 0;
++	bool _healthy = true;
++};
++
++#endif  // SRC_PROBEXUSB_HPP_
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+index c16944c..cd40973 100644
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -338,2 +338,4 @@ int SPIFlash::read(int base_addr, uint8_t *data, int len)
+ 
++	memset(tx + addr_len, 0xff, len);
++
+ 	int ret = _spi->spi_put(read_cmd, tx, rx, len+addr_len);

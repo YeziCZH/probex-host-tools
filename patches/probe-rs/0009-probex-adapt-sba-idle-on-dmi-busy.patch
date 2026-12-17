@@ -1,0 +1,129 @@
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -2675,19 +2675,58 @@
+             self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+         }
+         self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+-        for value in data {
+-            self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+-        }
++        // Confirm the initial address before relying on the SBA cursor.
++        self.dtm.execute()?;
+ 
++        let width = V::WIDTH.byte_width() as u64;
++        let mut written = 0;
+         let mut finish = || -> Result<(), RiscvError> {
+-            // Once SBDATA0 advances the bus address, a retry can write to the next word.
+-            self.dtm.execute_no_replay()?;
+-            let status = self.read_dm_register::<Sbcs>()?;
+-            let status = self.wait_for_sysbus_idle(status, Instant::now())?;
+-            if status.sberror() != 0 || status.sbbusyerror() {
+-                return Err(RiscvError::SystemBusAccess);
++            loop {
++                for value in &data[written..] {
++                    self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
++                }
++
++                let retry = match self.dtm.execute_no_replay() {
++                    Ok(()) => false,
++                    Err(RiscvError::DtmOperationInProcess) => true,
++                    Err(error) => return Err(error),
++                };
++                let status = self.read_dm_register::<Sbcs>()?;
++                let status = self.wait_for_sysbus_idle(status, start)?;
++                if status.sberror() != 0 || (!retry && status.sbbusyerror()) {
++                    return Err(RiscvError::SystemBusAccess);
++                }
++                if !retry {
++                    return Ok(());
++                }
++
++                // A successful SBA write advances SBADDRESS. Resume there
++                // after DMI BUSY instead of replaying accepted writes.
++                let bits = status.sbasize();
++                if !(1..=64).contains(&bits) {
++                    return Err(RiscvError::DtmOperationInProcess);
++                }
++                let mask = u64::MAX >> (64 - bits);
++                if data.len() as u64 > mask / width {
++                    return Err(RiscvError::DtmOperationInProcess);
++                }
++                let mut cursor = u64::from(self.read_dm_register::<Sbaddress0>()?.0);
++                if bits > 32 {
++                    cursor |= u64::from(self.read_dm_register::<Sbaddress1>()?.0) << 32;
++                }
++                let offset = cursor.wrapping_sub(address) & mask;
++                let index = offset / width;
++                if offset % width != 0 || !(written as u64..=data.len() as u64).contains(&index) {
++                    return Err(RiscvError::DtmOperationInProcess);
++                }
++                written = index as usize;
++                if status.sbbusyerror() {
++                    self.write_dm_register(sbcs)?;
++                }
++                if written == data.len() {
++                    return Ok(());
++                }
+             }
+-            Ok(())
+         };
+         finish().map_err(|error| RiscvError::SystemBusWriteIncomplete(Box::new(error)))
+     }
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -257,11 +257,13 @@
+                             match error {
+                                 DmiOperationError::RequestInProgress => {
+                                     self.clear_error_state()?;
++                                    self.state.idle_cycles =
++                                        self.state.idle_cycles.saturating_add(1);
+ 
+                                     if pipelined {
+                                         // The target may have already consumed part of a
+-                                        // side-effecting read stream; do not replay it.
+-                                        return Err(RiscvError::DtmOperationFailed);
++                                        // side-effecting stream; let its caller recover progress.
++                                        return Err(RiscvError::DtmOperationInProcess);
+                                     }
+ 
+                                     // A DMI scan reports the *previous* scan. The
+@@ -270,8 +272,6 @@
+                                     cmds.consume(e.results.len().saturating_sub(1));
+                                     self.state.jtag_results.merge_missing_from(e.results);
+ 
+-                                    self.state.idle_cycles =
+-                                        self.state.idle_cycles.saturating_add(1);
+                                     for (_, command) in cmds.iter_mut() {
+                                         match command {
+                                             JtagCommand::WriteRegister(write) => {
+@@ -1418,7 +1418,8 @@
+         };
+         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+         let _handles = dtm.schedule_read_repeated(0x3c, 3, 0).unwrap();
+-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationFailed)));
++        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
++        assert_eq!(dtm.state.idle_cycles, 1);
+         assert_eq!(probe.reads, [0x3c, 0x3c, 0x3c]);
+     }
+ 
+@@ -1479,7 +1480,8 @@
+         let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
+         dtm.schedule_write_sequence(&[(4, 11, 0), (5, 22, 0), (6, 33, 7)])
+             .unwrap();
+-        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationFailed)));
++        assert!(matches!(dtm.execute(), Err(RiscvError::DtmOperationInProcess)));
++        assert_eq!(dtm.state.idle_cycles, 1);
+         assert_eq!(probe.writes, [(4, 11), (5, 22), (6, 33)]);
+     }
+ 
+@@ -1497,8 +1499,9 @@
+         dtm.schedule_write(0x3c, 22).unwrap();
+         assert!(matches!(
+             dtm.execute_no_replay(),
+-            Err(RiscvError::DtmOperationFailed)
++            Err(RiscvError::DtmOperationInProcess)
+         ));
++        assert_eq!(dtm.state.idle_cycles, 1);
+         assert_eq!(probe.sba_committed, [(0x20000, 11)]);
+         assert_eq!(probe.sba_cursor, 0x20004);
+         assert_eq!(probe.writes, [(0x39, 0x20000), (0x3c, 11), (0x3c, 22)]);

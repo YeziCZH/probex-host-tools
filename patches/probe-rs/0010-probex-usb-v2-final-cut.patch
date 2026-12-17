@@ -1,0 +1,422 @@
+--- a/probe-rs/src/probe/hpmprobe/arm.rs
++++ b/probe-rs/src/probe/hpmprobe/arm.rs
+@@ -1,6 +1,6 @@
+-//! ADIv5 register access over the ProbeX Control tunnel.
++//! ADIv5 register access over the ProbeX Arm tunnel.
+ 
+-use super::{HpmProbe, HpmProbeError, STATUS_UNSUPPORTED_OPCODE, TUNNEL_CONTROL};
++use super::{HpmProbe, HpmProbeError, protocol::TUNNEL_ARM};
+ use crate::{
+     architecture::arm::{
+         ArmError, DapError, DebugPortWire, RegisterAddress, communication_interface::DapTransport,
+@@ -21,13 +21,13 @@
+ 
+ fn attach_request(wire: WireProtocol, clock: u32, bypass_ir: u8) -> Vec<u8> {
+     let mut request = vec![if wire == WireProtocol::Jtag {
+-        0x2d
++        0x06
+     } else {
+-        0x28
++        0x01
+     }];
+     request.extend_from_slice(&clock.to_le_bytes());
+     if wire == WireProtocol::Jtag {
+-        request.push(bypass_ir);
++        request.extend_from_slice(&[bypass_ir, 0, 0, 0]);
+     }
+     request
+ }
+@@ -43,8 +43,8 @@
+         self.configured = false;
+         self.release_needed = true;
+         self.interface_info = None;
+-        let reply = self.transport.exchange(TUNNEL_CONTROL, &request)?;
+-        if (jtag && reply.len() != 6) || (!jtag && (reply.len() != 7 || reply[2] != 1)) {
++        let reply = self.transport.exchange(TUNNEL_ARM, &request)?;
++        if (jtag && reply.len() != 6) || (!jtag && (reply.len() != 10 || reply[2] != 1)) {
+             return Err(HpmProbeError::Protocol("invalid Arm attach reply".into()));
+         }
+         self.configured = true;
+@@ -53,15 +53,15 @@
+ 
+     fn arm_register(&mut self, flags: u8, value: Option<u32>) -> Result<u32, ArmError> {
+         self.ensure_configured().map_err(DebugProbeError::from)?;
+-        let mut request = vec![0x29];
++        let mut request = vec![0x02];
+         request.extend_from_slice(&self.clock_hz.to_le_bytes());
+-        request.push(flags);
++        request.extend_from_slice(&[flags, 0, 0, 0]);
+         if let Some(value) = value {
+             request.extend_from_slice(&value.to_le_bytes());
+         }
+         let reply = self
+             .transport
+-            .exchange(TUNNEL_CONTROL, &request)
++            .exchange(TUNNEL_ARM, &request)
+             .map_err(|error| {
+                 if matches!(error, HpmProbeError::Firmware { status: 4, .. }) {
+                     ArmError::Dap(DapError::WaitResponse)
+@@ -70,8 +70,10 @@
+                 }
+             })?;
+         match reply.as_slice() {
+-            [0x29, 0, 1] if value.is_some() => Ok(0),
+-            [0x29, 0, 1, a, b, c, d] if value.is_none() => Ok(u32::from_le_bytes([*a, *b, *c, *d])),
++            [0x02, 0, 1, 0, 0, 0] if value.is_some() => Ok(0),
++            [0x02, 0, 1, 0, 0, 0, a, b, c, d] if value.is_none() => {
++                Ok(u32::from_le_bytes([*a, *b, *c, *d]))
++            }
+             _ => Err(ArmError::Probe(
+                 HpmProbeError::Protocol("invalid Arm DAP reply".into()).into(),
+             )),
+@@ -122,38 +124,27 @@
+         if self.protocol() != Some(WireProtocol::Swd) || self.0.clock_hz > 30_000_000 {
+             return Ok(false);
+         }
+-        // Probe the optional ARM memory capability without writing any target data.
+-        let capability = self.0.transport.exchange(TUNNEL_CONTROL, &[0x2b, 0]);
+-        match capability {
+-            Ok(reply) if reply.len() == 7 && reply[2] == 1 => {}
+-            Err(HpmProbeError::Firmware {
+-                status: STATUS_UNSUPPORTED_OPCODE,
+-                ..
+-            }) => return Ok(false),
+-            Ok(_) => return Ok(false),
+-            Err(error) => return Err(ArmError::Probe(error.into())),
+-        }
+-        let chunk = (self.0.transport.max_payload().saturating_sub(12) & !3).min(8172);
++        let chunk = (self.0.transport.max_payload().saturating_sub(12) & !3).min(8168);
+         if chunk < 4 {
+             return Ok(false);
+         }
+-        let mut request = Vec::with_capacity(12 + chunk);
++        let mut request = Vec::with_capacity(13 + chunk);
+         let mut address = address;
+         for part in data.chunks(chunk) {
+             request.clear();
+-            request.push(0x2a);
++            request.push(0x04);
+             request.extend_from_slice(&self.0.clock_hz.to_le_bytes());
+-            request.push(ap);
+             request.extend_from_slice(&address.to_le_bytes());
+             request.extend_from_slice(&((part.len() / 4) as u16).to_le_bytes());
++            request.extend_from_slice(&[ap, 0]);
+             request.extend_from_slice(part);
+             // A failure may have written some words. Return the error without replay.
+             let reply = self
+                 .0
+                 .transport
+-                .exchange(TUNNEL_CONTROL, &request)
++                .exchange(TUNNEL_ARM, &request)
+                 .map_err(|error| ArmError::Probe(error.into()))?;
+-            if reply.as_slice() != [0x2a, 0] {
++            if reply.as_slice() != [0x04, 0] {
+                 return Err(ArmError::Probe(
+                     HpmProbeError::Protocol("invalid Arm RAM write reply".into()).into(),
+                 ));
+@@ -268,11 +259,11 @@
+     fn arm_attach_uses_the_right_opcode_and_jtag_ir_length() {
+         assert_eq!(
+             attach_request(WireProtocol::Swd, 1_000_000, 0),
+-            [0x28, 0x40, 0x42, 0x0f, 0]
++            [0x01, 0x40, 0x42, 0x0f, 0]
+         );
+         assert_eq!(
+             attach_request(WireProtocol::Jtag, 1_000_000, 18),
+-            [0x2d, 0x40, 0x42, 0x0f, 0, 18]
++            [0x06, 0x40, 0x42, 0x0f, 0, 18, 0, 0, 0]
+         );
+     }
+ }
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -58,7 +58,6 @@
+     /// WCH RVSWD with short frames.
+     WchRvswd,
+     /// WCH RVSWD with long frames.
+-    WchRvswdLong,
+     /// Native Arm ADIv5 over SWD.
+     ArmSwd,
+     /// Native Arm ADIv5 over JTAG.
+@@ -73,12 +72,12 @@
+             Self::ArmSwd => 3,
+             Self::ArmJtag => 4,
+             Self::WchSdi => 5,
+-            Self::WchRvswd | Self::WchRvswdLong => 6,
++            Self::WchRvswd => 6,
+         }
+     }
+ 
+     fn is_wch(self) -> bool {
+-        matches!(self, Self::WchSdi | Self::WchRvswd | Self::WchRvswdLong)
++        matches!(self, Self::WchSdi | Self::WchRvswd)
+     }
+ 
+     fn arm_protocol(self) -> Option<WireProtocol> {
+@@ -98,12 +97,8 @@
+         Ok(())
+     }
+ 
+-    fn configure_request(self, clock_hz: u32) -> Vec<u8> {
+-        let mut request = protocol::configure_request(self.id(), clock_hz).to_vec();
+-        if matches!(self, Self::WchRvswd | Self::WchRvswdLong) {
+-            request.push(u8::from(self == Self::WchRvswdLong));
+-        }
+-        request
++    fn configure_request(self, clock_hz: u32) -> [u8; 9] {
++        protocol::configure_request(self.id(), clock_hz)
+     }
+ }
+ 
+@@ -663,13 +658,17 @@
+ 
+     fn select_protocol(&mut self, protocol: WireProtocol) -> Result<(), DebugProbeError> {
+         if let Some(selected) = self.physical_transport.arm_protocol() {
+-            return if selected == protocol { Ok(()) } else {
++            return if selected == protocol {
++                Ok(())
++            } else {
+                 Err(DebugProbeError::UnsupportedProtocol(protocol))
+             };
+         }
+         match protocol {
+             WireProtocol::Jtag => Ok(()),
+-            WireProtocol::Swd if self.physical_transport == HpmProbeTransport::Jtag && !self.attached => {
++            WireProtocol::Swd
++                if self.physical_transport == HpmProbeTransport::Jtag && !self.attached =>
++            {
+                 self.release()?;
+                 self.mode = HpmProbeMode::Direct;
+                 self.physical_transport = HpmProbeTransport::ArmSwd;
+@@ -699,9 +698,11 @@
+         if !self.has_arm_interface() {
+             return Err((
+                 self,
+-                crate::architecture::arm::ArmError::Probe(DebugProbeError::CommandNotSupportedByProbe {
+-                    command_name: "Arm interface",
+-                }),
++                crate::architecture::arm::ArmError::Probe(
++                    DebugProbeError::CommandNotSupportedByProbe {
++                        command_name: "Arm interface",
++                    },
++                ),
+             ));
+         }
+         Ok(crate::architecture::arm::ArmCommunicationInterface::create(
+@@ -733,9 +734,13 @@
+         crate::architecture::riscv::communication_interface::RiscvError,
+     > {
+         if !self.has_riscv_interface() {
+-            return Err(crate::architecture::riscv::communication_interface::RiscvError::DebugProbe(
+-                DebugProbeError::CommandNotSupportedByProbe { command_name: "RISC-V interface" },
+-            ));
++            return Err(
++                crate::architecture::riscv::communication_interface::RiscvError::DebugProbe(
++                    DebugProbeError::CommandNotSupportedByProbe {
++                        command_name: "RISC-V interface",
++                    },
++                ),
++            );
+         }
+         match self.mode {
+             HpmProbeMode::Direct => Ok(Box::new(HpmProbeDtmBuilder::new(self))),
+@@ -775,9 +780,14 @@
+     fn wch_transport_configures_the_correct_framing() {
+         use HpmProbeTransport::*;
+         let clock = 250_000;
+-        assert_eq!(WchSdi.configure_request(clock), [0x21, 5, 0x90, 0xd0, 3, 0]);
+-        assert_eq!(WchRvswd.configure_request(clock), [0x21, 6, 0x90, 0xd0, 3, 0, 0]);
+-        assert_eq!(WchRvswdLong.configure_request(clock), [0x21, 6, 0x90, 0xd0, 3, 0, 1]);
++        assert_eq!(
++            WchSdi.configure_request(clock),
++            [0x21, 5, 0, 0, 0, 0x90, 0xd0, 3, 0]
++        );
++        assert_eq!(
++            WchRvswd.configure_request(clock),
++            [0x21, 6, 0, 0, 0, 0x90, 0xd0, 3, 0]
++        );
+         assert!(WchSdi.validate_mode(HpmProbeMode::RawJtag).is_err());
+     }
+ 
+--- a/probe-rs/src/probe/hpmprobe/protocol.rs
++++ b/probe-rs/src/probe/hpmprobe/protocol.rs
+@@ -16,6 +16,7 @@
+ pub const LEGACY_PRODUCT_ID: u16 = 0xE001;
+ 
+ pub const TUNNEL_CONTROL: u8 = 0x00;
++pub const TUNNEL_ARM: u8 = 0x03;
+ pub const TUNNEL_RISCV: u8 = 0x01;
+ pub const TUNNEL_JTAG: u8 = 0x02;
+ 
+@@ -44,7 +45,6 @@
+ pub const JTAG_CAP_CJTAG_RAW: u32 = 1 << 3;
+ pub const JTAG_CAP_SEQUENCE_FREQUENCIES: u32 = 1 << 4;
+ pub const JTAG_CAP_DR41_BATCH: u32 = 1 << 5;
+-pub const JTAG_INFO_FREQUENCIES: u8 = 0x01;
+ 
+ pub const RISCV_READ_MEMORY_PROGBUF: u8 = 0x1e;
+ pub const RISCV_WRITE_MEMORY_PROGBUF: u8 = 0x1f;
+@@ -114,8 +114,10 @@
+ }
+ 
+ pub(crate) fn encode_frame(tunnel: u8, payload: &[u8], tag: u16) -> Vec<u8> {
+-    let padded = matches!((tunnel, payload[0], payload.len()),
+-        (3, 0x2a, 13..) | (1, 0x13 | 0x1f | 0x28 | 0x2f, 13..));
++    let padded = matches!(
++        (tunnel, payload[0], payload.len()),
++        (1, 0x13 | 0x1f | 0x28 | 0x2f, 13..)
++    );
+     let body_len = payload.len() - 1 + usize::from(padded);
+     let mut frame = Vec::with_capacity(FRAME_HEADER_SIZE + body_len);
+     frame.extend_from_slice(&[tunnel, 0]);
+@@ -163,7 +165,7 @@
+         major: response[2],
+         minor: response[3],
+         max_payload: max_payload.min(MAX_PAYLOAD),
+-        nonce: u32::from_le_bytes([response[7], response[8], response[9], response[10]]),
++        nonce: u32::from_le_bytes(response[7..11].try_into().unwrap()),
+     })
+ }
+ 
+@@ -200,11 +202,14 @@
+     })
+ }
+ 
+-pub(crate) fn configure_request(transport: u8, clock_hz: u32) -> [u8; 6] {
++pub(crate) fn configure_request(transport: u8, clock_hz: u32) -> [u8; 9] {
+     let clock = clock_hz.to_le_bytes();
+     [
+         CONTROL_CONFIGURE_DEBUG_TRANSPORT,
+         transport,
++        0,
++        0,
++        0,
+         clock[0],
+         clock[1],
+         clock[2],
+@@ -213,19 +218,19 @@
+ }
+ 
+ pub(crate) fn parse_configure_clock(response: &[u8], transport: u8) -> Result<u32, HpmProbeError> {
+-    if response.len() != 11 {
++    if response.len() != 14 {
+         return Err(HpmProbeError::Protocol(format!(
+-            "CONFIGURE_DEBUG_TRANSPORT response is {} bytes, expected 11",
++            "CONFIGURE_DEBUG_TRANSPORT response is {} bytes, expected 14",
+             response.len()
+         )));
+     }
+-    if response[2] != transport {
++    if response[2] != transport || response[3..6] != [0; 3] {
+         return Err(HpmProbeError::Protocol(format!(
+             "probe configured transport {}, expected {transport}",
+             response[2]
+         )));
+     }
+-    let clock = u32::from_le_bytes([response[7], response[8], response[9], response[10]]);
++    let clock = u32::from_le_bytes(response[10..14].try_into().unwrap());
+     if clock == 0 {
+         return Err(HpmProbeError::Protocol(
+             "probe configured a zero JTAG clock".into(),
+@@ -256,7 +261,12 @@
+     #[test]
+     fn frame_matches_the_firmware_header() {
+         let frame = encode_frame(TUNNEL_RISCV, &[0x10, 0x04, 0xB1, 0x07], 0x1234);
+-        assert_eq!(frame, vec![0x01, 0x00, 0x34, 0x12, 0x03, 0x00, 0x10, 0, 0x04, 0xB1, 0x07]);
++        assert_eq!(
++            frame,
++            vec![
++                0x01, 0x00, 0x34, 0x12, 0x03, 0x00, 0x10, 0, 0x04, 0xB1, 0x07
++            ]
++        );
+     }
+ 
+     #[test]
+@@ -292,16 +302,31 @@
+     fn configure_transport_checks_type_and_actual_clock() {
+         assert_eq!(
+             configure_request(CJTAG_TRANSPORT, 25_000_000),
+-            [0x21, 0x02, 0x40, 0x78, 0x7d, 0x01]
++            [0x21, 0x02, 0, 0, 0, 0x40, 0x78, 0x7d, 0x01]
+         );
+-        let mut reply = [0x21, 0, CJTAG_TRANSPORT, 0, 0, 0, 0, 0x40, 0x78, 0x7d, 0x01];
++        let mut reply = [
++            0x21,
++            0,
++            CJTAG_TRANSPORT,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0,
++            0x40,
++            0x78,
++            0x7d,
++            0x01,
++        ];
+         assert_eq!(
+             parse_configure_clock(&reply, CJTAG_TRANSPORT).unwrap(),
+             25_000_000
+         );
+         assert!(parse_configure_clock(&reply, JTAG_TRANSPORT).is_err());
+         assert!(parse_configure_clock(&reply[..10], CJTAG_TRANSPORT).is_err());
+-        reply[7..11].fill(0);
++        reply[10..14].fill(0);
+         assert!(parse_configure_clock(&reply, CJTAG_TRANSPORT).is_err());
+     }
+ }
+--- a/probe-rs/src/probe/hpmprobe/usb.rs
++++ b/probe-rs/src/probe/hpmprobe/usb.rs
+@@ -104,7 +104,7 @@
+         if payload.is_empty() {
+             return Err(HpmProbeError::Protocol("empty request payload".into()));
+         }
+-        if payload.len() > self.max_payload {
++        if payload.len() - 1 > self.max_payload {
+             return Err(HpmProbeError::Protocol(format!(
+                 "request payload {} exceeds negotiated maximum {}",
+                 payload.len(),
+@@ -112,12 +112,7 @@
+             )));
+         }
+ 
+-        let wire_tunnel = match (tunnel, payload[0]) {
+-            (0, 0x28..=0x30) => 3,
+-            (1, 0x32 | 0x33) => 4,
+-            (2, _) if self.cjtag => 5,
+-            _ => tunnel,
+-        };
++        let wire_tunnel = if tunnel == 2 && self.cjtag { 5 } else { tunnel };
+         self.request_tag = self.request_tag.wrapping_add(1).max(1);
+         let frame = protocol::encode_frame(wire_tunnel, payload, self.request_tag);
+         self.writer.write_all(&frame)?;
+--- a/probe-rs/src/probe/hpmprobe/jtag.rs
++++ b/probe-rs/src/probe/hpmprobe/jtag.rs
+@@ -575,14 +575,7 @@
+             self.jtag_max_clocks = u16::from_le_bytes([info[4], info[5]]) as usize;
+         }
+         if capabilities & protocol::JTAG_CAP_SEQUENCE_FREQUENCIES != 0 {
+-            let reply = self.transport.exchange(
+-                protocol::TUNNEL_JTAG,
+-                &[
+-                    protocol::JTAG_GET_INTERFACE_INFO,
+-                    protocol::JTAG_INFO_FREQUENCIES,
+-                ],
+-            )?;
+-            let [jtag, cjtag] = raw_sequence_frequencies(&info, &reply)?;
++            let [jtag, cjtag] = raw_sequence_frequencies(&info, &info)?;
+             for (transport, rates) in [("JTAG", jtag), ("cJTAG TCKC", cjtag)] {
+                 if rates.is_empty() {
+                     tracing::info!("Probe X {transport} sequence clocks unavailable");
+--- a/probe-rs-tools/src/bin/probe-rs/util/probe_config.rs
++++ b/probe-rs-tools/src/bin/probe-rs/util/probe_config.rs
+@@ -512,7 +512,6 @@
+             ("armjtag", HpmProbeTransport::ArmJtag),
+             ("wchsdi", HpmProbeTransport::WchSdi),
+             ("wchrvswd", HpmProbeTransport::WchRvswd),
+-            ("wchrvswdlong", HpmProbeTransport::WchRvswdLong),
+         ] {
+             let configs = configs(&format!(
+                 "[\"34b7:8003\".driver]\ntype = \"hpmprobe\"\ntransport = \"{name}\"\n"

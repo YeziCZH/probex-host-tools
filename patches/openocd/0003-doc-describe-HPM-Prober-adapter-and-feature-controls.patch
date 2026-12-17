@@ -1,0 +1,77 @@
+From 881a60e0bcb5d64a7fe22037dcd2c2b7b0d25bcb Mon Sep 17 00:00:00 2001
+From: Fan YANG <helloeagleyang@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 15:02:36 +0800
+Subject: [PATCH 3/3] doc: describe HPM Prober adapter and feature controls
+
+Document JTAG and cJTAG transport selection, adapter limitations, and runtime controls for probe-side RISC-V memory acceleration.
+---
+ doc/openocd.texi | 46 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/doc/openocd.texi b/doc/openocd.texi
+index faf65c8e6..6a7fde1cf 100644
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2534,7 +2534,7 @@ If this is not set, the product name is not used during device selection.
+ Specifies the @var{serial_string} of the adapter to use.
+ If this command is not specified, serial strings are not checked.
+ Only the following adapter drivers use the serial string from this command:
+-arm-jtag-ew, cmsis_dap, esp_usb_jtag, ft232r, ftdi, hla (stlink, ti-icdi), jlink, kitprog, opendus,
++arm-jtag-ew, cmsis_dap, esp_usb_jtag, ft232r, ftdi, hpm_prober, hla (stlink, ti-icdi), jlink, kitprog, opendus,
+ openjtag, osbdm, presto, rlink, st-link, usb_blaster (ublast2), usbprog, vsllink, xds110.
+ 
+ For jlink adapters, the @var{serial_string} is also compared
+@@ -2646,6 +2646,50 @@ emulation is not used for the CH347F dedicated output on pin 8.
+ 
+ @end deffn
+ 
++@deffn {Interface Driver} {hpm_prober}
++HPM Prober USB adapter using its high-level RISC-V debug protocol. The
++adapter requires exactly one configured TAP and checks its ID against the
++firmware-discovered IDCODE. It supports physical four-wire JTAG and two-wire
++cJTAG OScan1 when the probe firmware supports the selected transport. Use a
++RISC-V target and source @file{interface/hpm-prober.cfg} before the target
++configuration. Select cJTAG before initialization, for example:
++
++@example
++source [find interface/hpm-prober.cfg]
++hpm_prober transport cjtag
++adapter speed 1000
++@end example
++
++@deffn {Config Command} {hpm_prober transport} jtag|cjtag
++Select the physical transport. The default is @option{jtag}.
++@end deffn
++
++The adapter supports a single directly connected TAP and a RISC-V DTM version 1.
++Raw JTAG scans, BSCAN tunneling, and physical TRST/SRST pin control are not
++supported. In particular, configurations using reset-under-SRST or requiring
++those pins must use another adapter.
++
++Use @command{adapter serial} to select a probe. Set the adapter speed before
++initialization; changing speed during a session requires restarting OpenOCD.
++The RISC-V memory access order determines which probe-side memory engine may
++be used. For example, @command{riscv mem_access abstract sysbus progbuf}
++prefers the abstract-command engine. Probe-side offload is used only for the
++first selected method when the firmware advertises it and the access meets the
++engine's requirements. Other accesses and older firmware use OpenOCD's DMI
++implementation. A failed offloaded transfer is reported without replaying it,
++since the operation may already have had side effects. Register and
++run-control operations also use DMI transactions.
++
++@deffn {Command} {hpm_prober feature} [sba|progbuf|abstract [on|off]]
++Query or control probe-side memory offload for each method at runtime. All
++three switches default to @option{on}; @option{off} uses OpenOCD's DMI
++implementation for that method. Without arguments, the command lists all
++switches. The displayed firmware status reports the capability advertised by
++the connected probe, not whether the current target supports the method. It
++is @option{unknown} until the probe's capabilities have been queried.
++@end deffn
++@end deffn
++
+ @deffn {Interface Driver} {cklink}
+ Driver for the T-Head CK-Link Lite V2 JTAG probe and Bouffalo Lab
+ BL616/BL702 clones, including the built-in debugger on Bouffalo BL618
+-- 
+2.43.0
+

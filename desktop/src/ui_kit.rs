@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+use eframe::egui::{
+    self, vec2, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextStyle, Ui,
+};
+
+mod chrome;
+mod helpers;
+pub mod icons;
+mod tokens;
+pub use chrome::{handle_window_drag, window_controls};
+pub use helpers::{clock_range, clock_selector, copy_button, selected_clock};
+pub use tokens::{SemanticPalette, RADIUS_LG, RADIUS_MD, RADIUS_SM};
+
+pub const CONTROL_HEIGHT: f32 = 29.;
+
+pub fn fit_window_to_display(ctx: &egui::Context, previous: &mut Option<(egui::Vec2, f32)>) {
+    let monitor = ctx.input(|input| {
+        let window = input.viewport();
+        if [window.maximized, window.fullscreen, window.minimized].contains(&Some(true)) {
+            None
+        } else {
+            window.monitor_size
+        }
+    });
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let display = (monitor, ctx.pixels_per_point());
+    if *previous == Some(display) {
+        return;
+    }
+    *previous = Some(display);
+
+    // The backend reports the whole display in points. Leave space for the desktop chrome.
+    let limit = (monitor - vec2(24., 64.))
+        .floor()
+        .max(egui::Vec2::splat(1.));
+    let min = vec2(720., 460.).min((limit * 0.85).floor().max(egui::Vec2::splat(1.)));
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+    let size = ctx.screen_rect().size();
+    let fitted = size.min(limit).max(min);
+    if fitted != size {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fitted));
+    }
+}
+
+pub fn window_radius(ctx: &egui::Context) -> u8 {
+    ctx.input(|input| {
+        let window = input.viewport();
+        if window.maximized == Some(true) || window.fullscreen == Some(true) {
+            0
+        } else {
+            RADIUS_LG
+        }
+    })
+}
+
+pub fn resize_window(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection, ViewportCommand};
+
+    let Some(pointer) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let bounds = ctx.screen_rect();
+    if !bounds.contains(pointer) {
+        return;
+    }
+    let axis = |near, far, threshold| {
+        if near < threshold {
+            -1
+        } else if far < threshold {
+            1
+        } else {
+            0
+        }
+    };
+    let edges_x = (pointer.x - bounds.left(), bounds.right() - pointer.x);
+    let edges_y = (pointer.y - bounds.top(), bounds.bottom() - pointer.y);
+    let x = axis(edges_x.0, edges_x.1, 8.);
+    let y = axis(edges_y.0, edges_y.1, 8.);
+    let direction = match (x, y) {
+        (0, 0) => return,
+        (0, _) => (axis(edges_x.0, edges_x.1, 15.), y),
+        (_, 0) => (x, axis(edges_y.0, edges_y.1, 15.)),
+        _ => (x, y),
+    };
+    let (edge, cursor) = match direction {
+        (-1, -1) => (ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
+        (1, -1) => (ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
+        (-1, 1) => (ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
+        (1, 1) => (ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+        (-1, 0) => (ResizeDirection::West, CursorIcon::ResizeHorizontal),
+        (1, 0) => (ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        (0, -1) => (ResizeDirection::North, CursorIcon::ResizeVertical),
+        (0, 1) => (ResizeDirection::South, CursorIcon::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|input| input.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(edge));
+    }
+}
+
+pub fn window_modal(ctx: &egui::Context, id: &str) -> egui::Modal {
+    let modal = egui::Modal::new(egui::Id::new(id));
+    ctx.layer_painter(modal.area.layer()).rect_filled(
+        ctx.screen_rect(),
+        CornerRadius::same(window_radius(ctx)),
+        modal.backdrop_color,
+    );
+    modal.backdrop_color(Color32::TRANSPARENT)
+}
+
+pub fn configure(ctx: &egui::Context, visuals: egui::Visuals) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
+    style.text_styles = [
+        (TextStyle::Small, FontId::proportional(11.5)),
+        (TextStyle::Body, FontId::proportional(13.)),
+        (TextStyle::Button, FontId::proportional(13.)),
+        (TextStyle::Heading, FontId::proportional(20.)),
+        (TextStyle::Monospace, FontId::monospace(12.5)),
+    ]
+    .into();
+    style.spacing.item_spacing = vec2(10., 8.);
+    style.spacing.button_padding = vec2(11., 5.);
+    style.spacing.interact_size = vec2(48., CONTROL_HEIGHT);
+    style.spacing.menu_margin = Margin::same(6);
+    style.spacing.combo_width = 168.;
+    style.spacing.slider_width = 132.;
+    ctx.set_style(style);
+}
+
+pub fn align_controls(ctx: &egui::Context) {
+    let style = ctx.style();
+    let font = TextStyle::Button.resolve(&style);
+    let text_height = ctx.fonts(|fonts| fonts.row_height(&font));
+    let content_height = text_height.max(style.spacing.icon_width);
+    // The combo box lays out its content from the top padding before drawing its frame.
+    let padding = ((CONTROL_HEIGHT - content_height) / 2.).max(0.);
+    if style.spacing.button_padding.y != padding {
+        ctx.style_mut(|style| style.spacing.button_padding.y = padding);
+    }
+}
+
+fn card_shadow(dark: bool) -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 42 } else { 15 }),
+    }
+}
+
+fn card_inner<T>(
+    ui: &mut Ui,
+    title: &str,
+    target_bottom: Option<f32>,
+    draw: impl FnOnce(&mut Ui) -> T,
+) -> (T, f32) {
+    let visuals = ui.visuals().clone();
+    let mut natural_bottom = 0_f32;
+    let frame = Frame::new()
+        .fill(visuals.window_fill)
+        .shadow(card_shadow(visuals.dark_mode))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.y = 0.;
+            if !title.is_empty() {
+                let header = Frame::new()
+                    .fill(visuals.faint_bg_color)
+                    .corner_radius(CornerRadius {
+                        nw: RADIUS_MD,
+                        ne: RADIUS_MD,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(13, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(title).size(13.5).strong());
+                    });
+                let rect = header.response.rect;
+                ui.painter()
+                    .hline(rect.x_range(), rect.bottom(), visuals.window_stroke);
+            }
+            Frame::new()
+                .inner_margin(Margin::symmetric(13, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = spacing;
+                    let value = draw(ui);
+                    natural_bottom = ui.min_rect().bottom() + 9.0;
+                    if let Some(target) = target_bottom.filter(|&target| target > natural_bottom) {
+                        ui.expand_to_include_y(target - 9.0);
+                    }
+                    value
+                })
+                .inner
+        });
+    ui.painter().rect_stroke(
+        frame.response.rect,
+        CornerRadius::same(RADIUS_MD),
+        visuals.window_stroke,
+        StrokeKind::Inside,
+    );
+    (frame.inner, natural_bottom)
+}
+
+pub fn card<T>(ui: &mut Ui, title: &str, draw: impl FnOnce(&mut Ui) -> T) -> T {
+    card_inner(ui, title, None, draw).0
+}
+
+pub fn card_to_bottom<T>(
+    ui: &mut Ui,
+    title: &str,
+    target_bottom: Option<f32>,
+    draw: impl FnOnce(&mut Ui) -> T,
+) -> (T, f32) {
+    card_inner(ui, title, target_bottom, draw)
+}
+
+pub fn tile_grid(
+    ui: &mut Ui,
+    cols: usize,
+    gap: f32,
+    count: usize,
+    mut draw: impl FnMut(usize, &mut Ui),
+) {
+    let cols = cols.max(1);
+    let available = ui.available_width();
+    let tile_w = ((available - gap * (cols - 1) as f32) / cols as f32)
+        .floor()
+        .max(80.);
+    let mut index = 0;
+    while index < count {
+        let row_count = (count - index).min(cols);
+        let top_left = ui.cursor().min;
+        let max_bottom = ui.max_rect().bottom().max(top_left.y);
+        let mut row_height = 0_f32;
+        for c in 0..row_count {
+            let offset = c as f32 * (tile_w + gap);
+            let rect = Rect::from_min_max(
+                top_left + vec2(offset, 0.),
+                egui::pos2(top_left.x + offset + tile_w, max_bottom),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            child.set_width(tile_w);
+            child.set_max_width(tile_w);
+            draw(index + c, &mut child);
+            row_height = row_height.max(child.min_rect().height());
+        }
+        ui.advance_cursor_after_rect(Rect::from_min_size(top_left, vec2(available, row_height)));
+        index += row_count;
+    }
+}
+
+pub fn metric_tile(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    detail: &str,
+    accent: Color32,
+    monospace: bool,
+    bar: Option<f32>,
+) {
+    let visuals = ui.visuals().clone();
+    let frame = Frame::new()
+        .fill(visuals.window_fill)
+        .shadow(card_shadow(visuals.dark_mode))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(46.);
+            ui.spacing_mut().item_spacing.y = 3.;
+            ui.spacing_mut().interact_size.y = 0.;
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .small()
+                            .strong()
+                            .color(visuals.weak_text_color()),
+                    )
+                    .truncate(),
+                );
+                if !detail.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .small()
+                                    .strong()
+                                    .color(tokens::soft_tint_text(accent, visuals.dark_mode)),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+            });
+            let headline_h = ui
+                .fonts(|f| f.row_height(&FontId::proportional(17.)))
+                .ceil();
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), headline_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let mut main = RichText::new(value)
+                        .size(17.)
+                        .strong()
+                        .color(visuals.strong_text_color());
+                    if monospace {
+                        main = main.monospace();
+                    }
+                    ui.add(egui::Label::new(main).truncate());
+                },
+            );
+            if let Some(fraction) = bar {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 3.5), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 2., visuals.faint_bg_color);
+                let fill_w = (rect.width() * fraction.clamp(0., 1.)).max(2.);
+                painter.rect_filled(
+                    Rect::from_min_size(rect.min, vec2(fill_w, rect.height())),
+                    2.,
+                    accent,
+                );
+            } else {
+                ui.allocate_exact_size(vec2(ui.available_width().max(1.), 3.5), Sense::hover());
+            }
+        });
+    let rect = frame.response.rect;
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS_MD),
+        visuals.window_stroke,
+        StrokeKind::Inside,
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            rect.left_top() + vec2(1., 7.),
+            vec2(3., (rect.height() - 14.).max(8.)),
+        ),
+        1.5,
+        accent,
+    );
+}
+
+pub fn page_title(ui: &mut Ui, title: &str, description: &str) {
+    ui.label(RichText::new(title).heading().strong());
+    if !description.is_empty() {
+        ui.label(
+            RichText::new(description)
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+    ui.add_space(6.);
+}
+
+pub fn page_header(ui: &mut Ui, title: &str, description: &str, actions: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).heading().strong());
+            if !description.is_empty() {
+                ui.label(
+                    RichText::new(description)
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            actions(ui);
+        });
+    });
+    ui.add_space(6.);
+}
+
+pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    let visuals = ui.visuals().clone();
+    Frame::new()
+        .fill(visuals.faint_bg_color)
+        .stroke(visuals.window_stroke)
+        .corner_radius(CornerRadius::same(RADIUS_SM + 2))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            ui.spacing_mut().interact_size.y = CONTROL_HEIGHT - 5.;
+            ui.horizontal(|ui| {
+                for &(value, label) in options {
+                    let selected = *current == value;
+                    let text = if selected {
+                        RichText::new(label)
+                            .strong()
+                            .color(visuals.strong_text_color())
+                    } else {
+                        RichText::new(label).color(visuals.weak_text_color())
+                    };
+                    let mut button = Button::new(text)
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
+                        .min_size(vec2(0., CONTROL_HEIGHT - 5.));
+                    if selected {
+                        button = button
+                            .fill(visuals.window_fill)
+                            .stroke(visuals.window_stroke);
+                    } else {
+                        button = button.fill(Color32::TRANSPARENT).stroke(Stroke::NONE);
+                    }
+                    if ui.add(button).clicked() && !selected {
+                        *current = value;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
+    let visuals = ui.visuals();
+    let fill = tokens::soft_tint_fill(visuals.window_fill, color, visuals.dark_mode);
+    let stroke = tokens::soft_tint_stroke(visuals.window_fill, color, visuals.dark_mode);
+    let fg = tokens::soft_tint_text(color, visuals.dark_mode);
+    Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
+                ui.spacing_mut().interact_size.y = 0.;
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(9., 9.), Sense::hover());
+                    let painter = ui.painter();
+                    painter.circle_filled(rect.center(), 4.5, color.linear_multiply(0.24));
+                    painter.circle_filled(rect.center(), 2.8, color);
+                    ui.label(RichText::new(text).small().strong().color(fg));
+                });
+            });
+        });
+}
+
+pub fn caption(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .small()
+            .strong()
+            .color(ui.visuals().weak_text_color()),
+    );
+}
+
+pub fn input(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .font(TextStyle::Button)
+        .desired_width(width)
+        .min_size(vec2(0., CONTROL_HEIGHT))
+        .margin(Margin::symmetric(6, 2))
+        .vertical_align(Align::Center)
+}
+
+pub fn detail(ui: &mut Ui, label: &str, value: impl ToString) {
+    caption(ui, label);
+    ui.label(RichText::new(value.to_string()).strong());
+}
+
+pub fn readout(ui: &mut Ui, max_width: f32, text: impl Into<RichText>) {
+    ui.allocate_ui_with_layout(
+        vec2(0., CONTROL_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_max_width(max_width);
+            ui.add(egui::Label::new(text.into().text_style(TextStyle::Button)).truncate());
+        },
+    );
+}
+
+pub fn row(ui: &mut Ui, label: &str, value: impl ToString) {
+    let strong = ui.visuals().strong_text_color();
+    row_content(ui, label, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(value.to_string()).color(strong)).wrap());
+        });
+    });
+}
+
+pub fn row_content(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    let label_width = (ui.available_width() * 0.36).clamp(72., 120.);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_width, 19.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).color(ui.visuals().weak_text_color()))
+                        .truncate(),
+                );
+            },
+        );
+        content(ui);
+    });
+}
+
+pub fn kv_pair(ui: &mut Ui, label: &str, value: impl ToString) {
+    let strong = ui.visuals().strong_text_color();
+    let text = value.to_string();
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 0.;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(label)
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let response =
+                    ui.add(egui::Label::new(RichText::new(&text).small().color(strong)).truncate());
+                if !text.is_empty() && text != "—" {
+                    response.on_hover_text(&text);
+                }
+            });
+        });
+    });
+}
+
+pub fn status(ui: &mut Ui, text: &str, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+    ui.label(RichText::new(text).text_style(TextStyle::Button).strong());
+}
+
+pub fn primary(ui: &Ui, text: &str) -> Button<'static> {
+    tokens::semantic_button(text, SemanticPalette::from_visuals(ui.visuals()).primary)
+}
+
+pub fn success_button(ui: &Ui, text: &str) -> Button<'static> {
+    tokens::semantic_button(text, SemanticPalette::from_visuals(ui.visuals()).success)
+}
+
+pub fn warning_button(ui: &Ui, text: &str) -> Button<'static> {
+    tokens::semantic_button(text, SemanticPalette::from_visuals(ui.visuals()).warning)
+}
+
+pub fn danger_button(ui: &Ui, text: &str) -> Button<'static> {
+    tokens::semantic_button(text, SemanticPalette::from_visuals(ui.visuals()).danger)
+}
+
+pub fn soft_warning_button(ui: &Ui, text: &str) -> Button<'static> {
+    let color = SemanticPalette::from_visuals(ui.visuals()).warning;
+    tokens::soft_semantic_button(ui.visuals(), text, color)
+}
+
+pub fn soft_danger_button(ui: &Ui, text: &str) -> Button<'static> {
+    let color = SemanticPalette::from_visuals(ui.visuals()).danger;
+    tokens::soft_semantic_button(ui.visuals(), text, color)
+}
+
+pub fn primary_enabled(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    if enabled {
+        ui.add(primary(ui, text))
+    } else {
+        let button =
+            Button::new(RichText::new(text.to_owned()).color(ui.visuals().weak_text_color()))
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().window_stroke);
+        ui.add_enabled(false, button)
+    }
+}
+
+fn columns_inner(
+    ui: &mut Ui,
+    left_fraction: f32,
+    minimum: f32,
+    target_height: Option<f32>,
+    mut draw: impl FnMut(usize, Option<f32>, &mut Ui) -> f32,
+) -> Option<f32> {
+    let available = ui.available_width();
+    if available < minimum {
+        draw(0, None, ui);
+        ui.add_space(6.);
+        draw(1, None, ui);
+        return None;
+    }
+    let gap = ui.spacing().item_spacing.x;
+    let room = (available - gap).max(0.);
+    let left = (room * left_fraction).round();
+    let right = (room - left).max(0.);
+    let top_left = ui.cursor().min;
+    let max_bottom = ui.max_rect().bottom().max(top_left.y);
+    let target_bottom = target_height.map(|h| top_left.y + h);
+    let mut max_height = 0_f32;
+    let mut natural_max_height = 0_f32;
+    for (index, (offset, width)) in [(0., left), (left + gap, right)].into_iter().enumerate() {
+        let rect = Rect::from_min_max(
+            top_left + vec2(offset, 0.),
+            egui::pos2(top_left.x + offset + width, max_bottom),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_width(width);
+        child.set_max_width(width);
+        let nat_bottom = draw(index, target_bottom, &mut child);
+        natural_max_height = natural_max_height.max((nat_bottom - top_left.y).max(0.));
+        max_height = max_height.max(child.min_rect().height());
+    }
+    ui.advance_cursor_after_rect(Rect::from_min_size(top_left, vec2(available, max_height)));
+    Some(natural_max_height)
+}
+
+pub fn columns(
+    ui: &mut Ui,
+    left_fraction: f32,
+    minimum: f32,
+    mut draw: impl FnMut(usize, &mut Ui),
+) {
+    let _ = columns_inner(ui, left_fraction, minimum, None, |index, _, ui| {
+        draw(index, ui);
+        0.
+    });
+}
+
+pub fn balanced_columns(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    left_fraction: f32,
+    minimum: f32,
+    draw: impl FnMut(usize, Option<f32>, &mut Ui) -> f32,
+) {
+    let key = ui.make_persistent_id(("balanced_cols", id_salt));
+    let prev_target = ui.data(|data| data.get_temp::<f32>(key));
+    if let Some(natural_max) = columns_inner(ui, left_fraction, minimum, prev_target, draw) {
+        ui.data_mut(|data| data.insert_temp(key, natural_max));
+        if prev_target.is_none_or(|prev| (prev - natural_max).abs() > 0.5) {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+pub fn code(ui: &mut Ui, text: &str) {
+    Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().window_stroke)
+        .corner_radius(CornerRadius::same(RADIUS_SM))
+        .inner_margin(Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+        });
+}
+
+pub fn draw_chip(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    let p = |x: f32, y: f32| center + vec2(x, y);
+    let stroke = Stroke::new(1.45_f32, color);
+    let body = Rect::from_min_max(p(-6., -6.), p(6., 6.));
+    painter.rect_filled(body, 2.5, color.linear_multiply(0.18));
+    painter.rect_stroke(body, 2.5, stroke, StrokeKind::Middle);
+    painter.rect_filled(Rect::from_min_max(p(-2.2, -2.2), p(2.2, 2.2)), 1., color);
+    for n in [-3., 0., 3.] {
+        painter.line_segment([p(n, -9.), p(n, -6.)], stroke);
+        painter.line_segment([p(n, 6.), p(n, 9.)], stroke);
+        painter.line_segment([p(-9., n), p(-6., n)], stroke);
+        painter.line_segment([p(6., n), p(9., n)], stroke);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{RawInput, ViewportCommand, ViewportId};
+
+    #[test]
+    fn window_fits_after_a_dpi_change_and_keeps_manual_resizes() {
+        let ctx = egui::Context::default();
+        let mut previous = None;
+        let mut frame = |scale, monitor, size| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            viewport.native_pixels_per_point = Some(scale);
+            viewport.monitor_size = Some(monitor);
+            ctx.run(input, |ctx| fit_window_to_display(ctx, &mut previous))
+                .viewport_output
+                .remove(&ViewportId::ROOT)
+                .unwrap()
+                .commands
+        };
+        let initial = vec2(1220., 790.);
+        assert_eq!(
+            frame(1., vec2(1920., 1080.), initial),
+            vec![ViewportCommand::MinInnerSize(vec2(720., 460.))]
+        );
+        let monitor = vec2(960., 540.);
+        assert_eq!(
+            frame(2., monitor, initial),
+            vec![
+                ViewportCommand::MinInnerSize(vec2(720., 404.)),
+                ViewportCommand::InnerSize(vec2(936., 476.)),
+            ]
+        );
+        assert!(frame(2., monitor, vec2(820., 440.)).is_empty());
+    }
+}

@@ -1,0 +1,126 @@
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -263,6 +263,8 @@
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("ef3l90_serial", "anlogic", "ef3l90", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
++	SPI_BOARD("pgl22g_mbg324_serial", "pango", "pgl22g", "probex",
++			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("pgl22g_mbg324_sspi", "pango", "pgl22g", "probex",
+ 			0, 0, 0, 0, 0, 0, 0, 0, 0, CABLE_MHZ(1)),
+ 	SPI_BOARD("slg47910", "renesas", "slg47910", "probex",
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -964,13 +964,14 @@
+ 			const char *device;
+ 			const char *package;
+ 			uint32_t idcode;
+-			bool logos2;
++			bool slave_spi;
+ 		} pango_profiles[] = {
+-			{"pgl22g_mbg324_sspi", "PGL22G-MBG324", "Logos-PGL22G-", "-MBG324", 0x00303899U, false},
+-			{"pg2l25h_mbg325_serial", "PG2L25H-MBG325", "Logos2-PG2L25H-", "-MBG325", 0x00600899U, true},
+-			{"pg2l50h_fbg484_serial", "PG2L50H-FBG484", "Logos2-PG2L50H-", "-FBG484", 0x00601899U, true},
+-			{"pg2l100h_fbg676_serial", "PG2L100H-FBG676", "Logos2-PG2L100H-", "-FBG676", 0x00602899U, true},
+-			{"pg2l200h_fbb676_serial", "PG2L200H-FBB676", "Logos2-PG2L200H-", "-FBB676", 0x00603899U, true},
++			{"pgl22g_mbg324_sspi", "PGL22G-MBG324", "Logos-PGL22G-", "-MBG324", 0x00303899U, true},
++			{"pgl22g_mbg324_serial", "PGL22G-MBG324", "Logos-PGL22G-", "-MBG324", 0x00303899U, false},
++			{"pg2l25h_mbg325_serial", "PG2L25H-MBG325", "Logos2-PG2L25H-", "-MBG325", 0x00600899U, false},
++			{"pg2l50h_fbg484_serial", "PG2L50H-FBG484", "Logos2-PG2L50H-", "-FBG484", 0x00601899U, false},
++			{"pg2l100h_fbg676_serial", "PG2L100H-FBG676", "Logos2-PG2L100H-", "-FBG676", 0x00602899U, false},
++			{"pg2l200h_fbb676_serial", "PG2L200H-FBB676", "Logos2-PG2L200H-", "-FBB676", 0x00603899U, false},
+ 		};
+ 		const auto pango = std::find_if(std::begin(pango_profiles), std::end(pango_profiles),
+ 			[&args](const PangoSerialProfile &profile) { return args.board == profile.board; });
+@@ -981,7 +982,7 @@
+ 				    args.enable_quad || args.disable_quad || args.unprotect_flash ||
+ 				    args.protect_flash || args.bulk_erase_flash || args.freq > 1000000U)
+ 					throw std::runtime_error("ProbeX: Pango serial mode requires .sbit SRAM configuration at up to 1 MHz");
+-				const bool logos2 = pango->logos2;
++				const bool slave_spi = pango->slave_spi;
+ 
+ 				RawParser bit(args.bit_file, false);
+ 				constexpr unsigned payload_start = 0x664;
+@@ -1009,7 +1010,7 @@
+ 						have_id = (word(data + i + 4) & 0x0fffffffU) == pango->idcode;
+ 						i += 4;
+ 					} else if (have_id && packet == 0xa8c00001U) {
+-						if (!logos2 && (word(data + i + 4) & 0x10U))
++						if (slave_spi && (word(data + i + 4) & 0x10U))
+ 							throw std::runtime_error("ProbeX: export .sbit without Persist Slave SPI Pin");
+ 						have_control = true;
+ 					}
+@@ -1017,11 +1018,11 @@
+ 				if (!have_control)
+ 					throw std::runtime_error("ProbeX: missing Pango sync, matching IDR, or CTRL0R");
+ 				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num,
+-					logos2 ? ProbeXSpi::Use::Logos2Serial : ProbeXSpi::Use::Pgl22g);
+-				if (logos2)
+-					spi.configureLogos2Serial(data, length);
++					slave_spi ? ProbeXSpi::Use::Pgl22g : ProbeXSpi::Use::PangoSerial);
++				if (slave_spi)
++					spi.configurePgl22g(data, length);
+ 				else
+-					spi.configurePgl22g(data, length);
++					spi.configurePangoSerial(data, length);
+ 				printSuccess(std::string(pango->name) + " configuration complete (INIT and DONE high)");
+ 				return EXIT_SUCCESS;
+ 			} catch (const std::exception &error) {
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget, Pgl22g, Logos2Serial, Ef3Serial };
++	enum class Use { Nor, Epcs64, Ice40, GateMate, EfinixTrion25, EfinixT120, EfinixTi60, Slg47910, LatticeTarget, Pgl22g, PangoSerial, Ef3Serial };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);
+@@ -22,7 +22,7 @@
+ 	void configureGateMate(const uint8_t *data, uint32_t length);
+ 	void configureEfinix(const uint8_t *data, uint32_t length);
+ 	void configureEf3Serial(const uint8_t *data, uint32_t length);
+-	void configureLogos2Serial(const uint8_t *data, uint32_t length);
++	void configurePangoSerial(const uint8_t *data, uint32_t length);
+ 	void configurePgl22g(const uint8_t *data, uint32_t length);
+ 	void configureSlg47910(const uint8_t *data, uint32_t length);
+ 	void configureLatticeTarget(uint32_t idcode, const uint8_t *data, uint32_t length);
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -256,15 +256,15 @@
+ 	throw std::runtime_error("ProbeX: EF3 INITN/DONE did not report success");
+ }
+ 
+-void ProbeXSpi::configureLogos2Serial(const uint8_t *data, uint32_t length)
+-{
+-	using namespace std::chrono_literals;
+-	// UG040005 Figure 2-15: TPL <= 11ms, TINIT2CLK >= 200us.
+-	// MODE[2:0] is strapped to 111. The fixture combines INIT_FLAG_N and CFG_DONE.
++void ProbeXSpi::configurePangoSerial(const uint8_t *data, uint32_t length)
++{
++	using namespace std::chrono_literals;
++	// DS02001 Table 4-15 and UG040005 Figure 2-15 require 200 us
++	// after INIT rises. Wait for the slower device family (TPL <= 11 ms).
+ 	command(spi, {config_io, 0}, 3);
+ 	std::this_thread::sleep_for(100us);
+ 	if (command(spi, {config_io}, 3)[2] != 0)
+-		throw std::runtime_error("ProbeX: Logos2 configuration status stayed high in reset");
++		throw std::runtime_error("ProbeX: Pango Slave Serial configuration status stayed high in reset");
+ 	command(spi, {config_io, 1}, 3);
+ 	std::this_thread::sleep_for(12ms);
+ 	transfer(nullptr, data, nullptr, length);
+@@ -280,11 +280,11 @@
+ 			transfer(nullptr, nops.data(), nullptr, 16);
+ 			if (command(spi, {config_io}, 3)[2] == 1)
+ 				return;
+-			throw std::runtime_error("ProbeX: Logos2 INIT/DONE fell during wakeup");
++			throw std::runtime_error("ProbeX: Pango Slave Serial INIT/DONE fell during wakeup");
+ 		}
+ 		transfer(nullptr, nops.data(), nullptr, nops.size());
+ 	} while (std::chrono::steady_clock::now() < deadline);
+-	throw std::runtime_error("ProbeX: Logos2 INIT/DONE did not report success");
++	throw std::runtime_error("ProbeX: Pango Slave Serial INIT/DONE did not report success");
+ }
+ 
+ void ProbeXSpi::configurePgl22g(const uint8_t *data, uint32_t length)

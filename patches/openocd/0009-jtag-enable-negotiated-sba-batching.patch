@@ -1,0 +1,91 @@
+diff --git a/doc/openocd.texi b/doc/openocd.texi
+index 30a44807f..3ac9b4a90 100644
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2676,10 +2676,9 @@ advertises them, and falls back to the older packed-cycle
+ command otherwise. During raw-mode initialization, OpenOCD prints the supported
+ JTAG and cJTAG (TCKC) sequence clock settings when the firmware advertises the
+ frequency query. Raw mode buffers readback for scans queued together, so
+-several scans can share a USB exchange. For SBA v1 memory reads, this adapter
+-also advertises queued DMI readback when @command{hpm_probex dmi_batch on}
+-is selected and the target DM accepts the required SBA streaming settings. This option
+-defaults to @option{off}. The probe does not control physical TRST/SRST pins in
++several scans can share a USB exchange. On four-wire JTAG, OpenOCD automatically
++queues SBA v1 streaming reads when the compact 41-bit scan path is available.
++The probe does not control physical TRST/SRST pins in
+ either mode.
+ @end deffn
+ 
+@@ -2693,15 +2692,25 @@ current setting. This command can be used after initialization.
+ @end deffn
+ 
+ @deffn {Command} {hpm_probex dmi_batch} on|off
+-Allow OpenOCD to group SBA v1 reads into each raw JTAG DMI queue. Probe X
+-batches up to 41 words for 32-bit incrementing accesses with 41-bit DMI
+-scans, and up to 32 words for other eligible accesses.
+-The default is @option{off}. The optimized path is used only when
++Override automatic SBA v1 read batching. By default, batching follows the
++availability of compact four-wire JTAG scans. Use @option{on} to allow queued
++reads on other raw paths, including cJTAG, or @option{off} for single reads.
++For eligible 32-bit incrementing reads, a compact packet carries up to 255
++words plus the final DMI NOP. Standard sequence packets carry up to 41 words
++plus the NOP for 41-bit DMI. Other eligible reads batch up to 32 words.
++OpenOCD uses streaming only when
+ the target DM accepts @code{sbreadonaddr}, @code{sbreadondata}, and (for
+ incrementing reads) @code{sbautoincrement}. Unsupported streaming settings
+ use individual address-triggered reads.
+ @end deffn
+ 
++@deffn {Config Command} {hpm_probex dr41_batch} on|off
++Before initialization, enable or disable compact packets for matching four-wire
++JTAG queues. The default is @option{on}. This encoding requires the all-clocks DR41 capability
++in raw JTAG tunnel version 1.4 or later, the native sequence queue, short TAP
++paths and sufficient USB payload space. Other queues use the regular encoder.
++@end deffn
++
+ In direct mode, the adapter supports a single directly connected TAP and a
+ RISC-V DTM version 1. Raw scans and BSCAN tunneling are unavailable in that
+ mode. Configurations requiring physical TRST/SRST pins must use another adapter.
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index 97cb71bbc..d82f1e52c 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -46,6 +46,7 @@ static bool configured;
+ static bool raw_mode;
+ static bool raw_sequence_supported;
+ static bool dmi_batch_enabled;
++static bool dmi_batch_configured;
+ static bool feature_enabled[HPM_PROBER_FEATURE_COUNT] = {true, true, true};
+ static const char *const feature_names[HPM_PROBER_FEATURE_COUNT] = {
+ 	"sba", "progbuf", "abstract"
+@@ -217,7 +218,7 @@ static const struct adapter_capability_ops hpm_capabilities = {
+ #define HPM_DR41_CAPTURE_SIZE 6U
+ #define HPM_DR41_MAX_IDLE 512U
+ 
+-static bool dr41_batch_enabled;
++static bool dr41_batch_enabled = true;
+ static bool dr41_batch_supported;
+ static bool sequence_queue_enabled = true;
+ 
+@@ -234,9 +235,11 @@ static bool hpm_dr41_enabled(void)
+ 
+ static int hpm_query_raw_capabilities(uint32_t *supported, uint32_t *enabled)
+ {
++	const bool compact = hpm_dr41_enabled();
++	const bool batch_reads = dmi_batch_configured ? dmi_batch_enabled : compact;
+ 	*supported = ADAPTER_CAP_RISCV_DMI_READ_BATCH;
+-	*enabled = dmi_batch_enabled ? ADAPTER_CAP_RISCV_DMI_READ_BATCH : 0;
+-	if (hpm_dr41_enabled()) {
++	*enabled = batch_reads ? ADAPTER_CAP_RISCV_DMI_READ_BATCH : 0;
++	if (compact) {
+ 		*supported |= ADAPTER_CAP_RISCV_DR41_BATCH;
+ 		*enabled |= ADAPTER_CAP_RISCV_DR41_BATCH;
+ 	}
+@@ -1167,6 +1170,7 @@ COMMAND_HANDLER(hpm_dmi_batch_command)
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
+ 	COMMAND_PARSE_ON_OFF(CMD_ARGV[0], dmi_batch_enabled);
++	dmi_batch_configured = true;
+ 	return ERROR_OK;
+ }
+ COMMAND_HANDLER(hpm_sequence_queue_command)

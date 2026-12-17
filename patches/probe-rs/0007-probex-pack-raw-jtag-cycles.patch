@@ -1,0 +1,19 @@
+diff --git a/probe-rs/src/probe/hpmprobe/jtag.rs b/probe-rs/src/probe/hpmprobe/jtag.rs
+--- a/probe-rs/src/probe/hpmprobe/jtag.rs
++++ b/probe-rs/src/probe/hpmprobe/jtag.rs
+@@ -565,6 +565,15 @@
+         self.jtag_packed_cycles = physical_transport == HpmProbeTransport::Cjtag
+             && capabilities & protocol::JTAG_CAP_PACKED_CYCLES != 0;
+         self.jtag_dr41_batch = raw_dr41_supported(&info, physical_transport);
++        if physical_transport == HpmProbeTransport::Jtag
++            && !self.jtag_dr41_batch
++            && capabilities & protocol::JTAG_CAP_PACKED_CYCLES != 0
++        {
++            // Packed cycles can use the full clock limit advertised by the
++            // firmware. Sequence packets are also limited by their records.
++            self.jtag_packed_cycles = true;
++            self.jtag_max_clocks = u16::from_le_bytes([info[4], info[5]]) as usize;
++        }
+         if capabilities & protocol::JTAG_CAP_SEQUENCE_FREQUENCIES != 0 {
+             let reply = self.transport.exchange(
+                 protocol::TUNNEL_JTAG,

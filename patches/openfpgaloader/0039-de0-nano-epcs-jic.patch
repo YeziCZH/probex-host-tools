@@ -1,0 +1,329 @@
+diff --git a/src/altera.cpp b/src/altera.cpp
+--- a/src/altera.cpp
++++ b/src/altera.cpp
+@@ -8,7 +8,9 @@
+ #include <inttypes.h>
+ #include <string.h>
+ 
++#include <fstream>
+ #include <map>
++#include <string_view>
+ #include <string>
+ #include <vector>
+ 
+@@ -226,12 +228,18 @@
+ 	bitname = PathHelper::absolutePath(bitname);
+ #endif
+ 
++	if (_spiOverJtagPath.empty() && bitname.size() >= 3 &&
++			bitname.compare(bitname.size() - 3, 3, ".gz") == 0 &&
++			!std::ifstream(bitname, std::ios::binary))
++		bitname.resize(bitname.size() - 3);
++
+ 	std::cout << "use: " << bitname << std::endl;
+ 
+ 	/* first: load spi over jtag */
+ 	try {
+ 		RawParser bridge(bitname, false);
+ 		bridge.parse();
++		_clk_period = 1e9 / static_cast<float>(_jtag->getClkFreq());
+ 		programMem(bridge);
+ 	} catch (std::exception &e) {
+ 		printError(e.what());
+@@ -245,6 +253,9 @@
+ {
+ 	if (_mode == Device::NONE_MODE)
+ 		return;
++
++	if (_file_extension == "sof")
++		throw std::runtime_error("Convert SOF to uncompressed RBF with quartus_cpf before programming");
+ 
+ 	/* Access clk frequency to store clk_period required
+ 	 * for all operations. Can't be done at CTOR because
+@@ -280,6 +291,13 @@
+ 		_bit.parse();
+ 		programMem(_bit);
+ 	} else if (_mode == Device::SPI_MODE) {
++		if (_file_extension == "jic") {
++			if (!is_ep4ce22() || offset)
++				throw std::runtime_error("EP4CE22/EPCS16 JIC requires Flash offset zero");
++			program_epcs16_jic(unprotect_flash);
++			return;
++		}
++
+ 		// reverse only bitstream raw binaries data no
+ 		bool reverseOrder = false;
+ 		if (_file_extension == "rbf" || _file_extension == "rpd")
+@@ -299,9 +317,82 @@
+ 			throw std::runtime_error(e.what());
+ 		}
+ 
+-		if (!FlashInterface::write(offset, data, length, unprotect_flash))
++		if (!FlashInterface::write(offset, data, length, unprotect_flash, is_ep4ce22()))
+ 			throw std::runtime_error("Fail to write data");
+ 	}
++}
++
++void Altera::program_epcs16_jic(bool unprotect_flash)
++{
++	constexpr uint32_t capacity = 2U << 20;
++	RawParser file(_filename, false);
++	file.parse();
++	const auto *data = file.getData();
++	const size_t size = file.getLength() / 8;
++	if (size < 20 || memcmp(data, "JIC", 4) || ARRAY2INT32((data + 4)) != 0)
++		throw std::runtime_error("Invalid Quartus JIC header");
++
++	// Quartus appends the complemented reflected CRC-16 (polynomial 0x1021).
++	uint16_t crc = 0xffff;
++	for (size_t i = 0; i < size - 2; ++i) {
++		crc ^= data[i];
++		for (unsigned bit = 0; bit < 8; ++bit)
++			crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
++	}
++	if (uint16_t(~crc) != ARRAY2INT16((data + size - 2)))
++		throw std::runtime_error("Invalid Quartus JIC checksum");
++
++	std::string_view fpga, flash;
++	const uint8_t *payload = nullptr;
++	bool has_checksum_record = false;
++	const uint32_t records = ARRAY2INT32((data + 8));
++	size_t pos = 12;
++	for (uint32_t index = 0; index < records; ++index) {
++		if (size - pos < 6)
++			throw std::runtime_error("Truncated Quartus JIC record header");
++		const uint16_t tag = ARRAY2INT16((data + pos));
++		const uint32_t length = ARRAY2INT32((data + pos + 2));
++		pos += 6;
++		if (length > size - pos)
++			throw std::runtime_error("Truncated Quartus JIC record");
++		const auto *record = data + pos;
++		switch (tag) {
++		case 0x02:
++		case 0x1b: {
++			auto &name = tag == 0x02 ? fpga : flash;
++			if (!name.empty() || length < 2 || record[length - 1] != 0)
++				throw std::runtime_error("Invalid Quartus JIC device record");
++			name = std::string_view(reinterpret_cast<const char *>(record), length - 1);
++			break;
++		}
++		case 0x1c:
++			// Full EPCS16 address-zero image with Quartus's 12-byte page header.
++			if (payload || length != capacity + 12 ||
++					memcmp(record, "\0\0\0\0\0\0\0\0\0\x01\x01\0", 12))
++				throw std::runtime_error("Unsupported Quartus JIC Flash layout");
++			payload = record + 12;
++			break;
++		case 0x01: case 0x03: case 0x1a: case 0x1e:
++			break;
++		case 0x08:
++			if (length != 2 || pos + length != size || index + 1 != records)
++				throw std::runtime_error("Invalid Quartus JIC checksum record");
++			has_checksum_record = true;
++			break;
++		default:
++			throw std::runtime_error("Unsupported Quartus JIC record");
++		}
++		pos += length;
++	}
++	if (pos != size || !payload || !has_checksum_record || fpga != "EP4CE22" || flash != "EPCS16")
++		throw std::runtime_error("Expected a complete EP4CE22/EPCS16 JIC");
++
++	// 0x1c data is in RPD order. The SPI bridge writes MSB first.
++	std::vector<uint8_t> image(capacity);
++	for (uint32_t i = 0; i < capacity; ++i)
++		image[i] = RawParser::reverseByte(payload[i]);
++	if (!FlashInterface::write(0, image.data(), capacity, unprotect_flash, true, capacity))
++		throw std::runtime_error("Failed to program EPCS16 JIC");
+ }
+ 
+ uint32_t Altera::idCode()
+@@ -431,7 +522,7 @@
+ 		throw std::runtime_error("MAX 10 raw image is empty or exceeds the selected sectors");
+ 
+ 	const uint32_t base_addr = start_addr + offset / 4;
+-	std::vector<uint8_t> buff((length + 3) & ~3U, 0xff);
++	std::vector<uint8_t> buff((size_t(length) + 3) & ~size_t(3), 0xff);
+ 	for (uint32_t i = 0; i < length; ++i)
+ 		buff[i ^ 3U] = data[i];
+ 
+diff --git a/src/altera.hpp b/src/altera.hpp
+--- a/src/altera.hpp
++++ b/src/altera.hpp
+@@ -74,6 +74,10 @@
+ 			return FlashInterface::bulk_erase_flash();
+ 		}
+ 
++		uint32_t epcs_probe_clock() const override {
++			return is_ep4ce22() ? _jtag->getClkFreq() : 0;
++		}
++
+ 		using FlashInterface::spi_put;
+ 		int spi_put(uint8_t cmd, const uint8_t *tx, uint8_t *rx,
+ 				uint32_t len) override;
+@@ -85,6 +89,8 @@
+ 		bool post_flash_access() override;
+ 
+ 	private:
++		bool is_ep4ce22() const { return (_idcode & 0x0fffffff) == 0x020f30dd; }
++		void program_epcs16_jic(bool unprotect_flash);
+ 		enum altera_family_t {
+ 			MAX2_FAMILY      = 0,
+ 			MAX10_FAMILY     = 1,
+diff --git a/src/flashInterface.cpp b/src/flashInterface.cpp
+--- a/src/flashInterface.cpp
++++ b/src/flashInterface.cpp
+@@ -213,7 +213,7 @@
+ }
+ 
+ bool FlashInterface::write(uint32_t offset, const uint8_t *data, uint32_t len,
+-		bool unprotect_flash, bool preserve_neighbors)
++		bool unprotect_flash, bool preserve_neighbors, uint32_t required_capacity)
+ {
+ 	bool ret = true;
+ 	if (!prepare_flash_access())
+@@ -224,7 +224,10 @@
+ 		SPIFlash flash(this, unprotect_flash, _spif_verbose);
+ 		restore_flash_access_frequency();
+ 		flash.read_status_reg();
+-		if (preserve_neighbors) {
++		if (required_capacity && flash.capacity_bytes() != required_capacity) {
++			printError("Detected Flash capacity does not match the image");
++			ret = false;
++		} else if (preserve_neighbors) {
+ 			ret = flash.program_range(offset, data, len, _spif_verify, _spif_rd_burst);
+ 		} else {
+ 			ret = flash.erase_and_prog(offset, data, len) == 0;
+diff --git a/src/flashInterface.hpp b/src/flashInterface.hpp
+--- a/src/flashInterface.hpp
++++ b/src/flashInterface.hpp
+@@ -49,7 +49,7 @@
+ 	 * \return false when something fails
+ 	 */
+ 	bool write(uint32_t offset, const uint8_t *data, uint32_t len,
+-		bool unprotect_flash, bool preserve_neighbors = false);
++		bool unprotect_flash, bool preserve_neighbors = false, uint32_t required_capacity = 0);
+ 
+ 	bool write(const std::vector<FlashDataSection>&sections,
+ 		bool unprotect_flash, bool full_erase=false);
+@@ -96,6 +96,7 @@
+ 	 * \return 0 when success
+ 	 */
+ 	virtual int spi_put(const uint8_t *tx, uint8_t *rx, uint32_t len);
++	virtual uint32_t epcs_probe_clock() const { return 0; }
+ 
+ 	/*!
+ 	 * \brief wait until register content and mask match cond, or timeout
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -109,6 +109,23 @@
+ 	.global_lock = false,
+ };
+ 
++static const flash_t epcs16_flash = {
++	.manufacturer = "Altera",
++	.model = "EPCS16",
++	.nr_sector = 32,
++	.sector_erase = true,
++	.tb_register = NONER,
++	.quad_register = NONER,
++};
++static const flash_t epcs64_flash = {
++	.manufacturer = "Altera",
++	.model = "EPCS64",
++	.nr_sector = 128,
++	.sector_erase = true,
++	.tb_register = NONER,
++	.quad_register = NONER,
++};
++
+ static bool is_w25q512jv(uint32_t jedec)
+ {
+ 	return jedec == 0xef4020 || jedec == 0xef7020;
+@@ -340,7 +357,7 @@
+ 
+ int SPIFlash::read(int base_addr, uint8_t *data, int len)
+ {
+-	if (_epcql1024 && (base_addr < 0 || len < 0 || uint64_t(base_addr) + len > capacity_bytes()))
++	if ((_epcql1024 || _epcs) && (base_addr < 0 || len < 0 || uint64_t(base_addr) + len > capacity_bytes()))
+ 		return -1;
+ 
+ 	while (len > 0) {
+@@ -442,6 +459,10 @@
+ 
+ bool SPIFlash::supports_block_protection()
+ {
++	if (_epcs && (read_status_reg() & 0x3c)) {
++		printError("EPCS: Flash block protection is set");
++		return false;
++	}
+ 	if (_epcql1024 && get_bp() != 0) {
+ 		printError("EPCQL1024: Flash block protection is set");
+ 		return false;
+@@ -765,7 +786,24 @@
+ 	uint8_t rx[512];
+ 	bool has_edid = false;
+ 
+-	_spi->spi_put(0x9F, NULL, rx, 4);
++	if (_spi->spi_put(0x9f, nullptr, rx, 4) != 0)
++		throw std::runtime_error("Read ID failed");
++	if (const uint32_t clock = _spi->epcs_probe_clock();
++			clock && ((rx[0] == 0xff && rx[1] == 0xff && rx[2] == 0xff) ||
++				  (rx[0] == 0 && rx[1] == 0 && rx[2] == 0))) {
++		// The Cyclone IV bridge passes TCK directly to the Flash DCLK.
++		if (clock > 20000000)
++			throw std::runtime_error("EPCS: use --freq 20M or lower for Flash reads");
++		const uint8_t dummy[5] = {};
++		uint8_t id[5] = {};
++		if (_spi->spi_put(0xab, dummy, id, sizeof(id)) != 0 ||
++				id[3] != id[4] || (id[3] != 0x14 && id[3] != 0x16))
++			throw std::runtime_error("EPCS: expected silicon ID 0x14 or 0x16");
++		_epcs = true;
++		_flash_model = id[3] == 0x14 ? &epcs16_flash : &epcs64_flash;
++		printInfo("Detected: Altera " + _flash_model->model);
++		return;
++	}
+ 	_jedec_id = 0;
+ 	for (int i=0; i < 4; i++) {
+ 		_jedec_id = _jedec_id << 8;
+@@ -979,6 +1017,10 @@
+ 
+ int SPIFlash::disable_protection()
+ {
++	if (_epcs) {
++		printError("EPCS: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	if ((_jedec_id >> 8) == gd25q128_jedec) {
+ 		printError("GD25Q128: automatic protection changes are unsupported");
+ 		return -1;
+@@ -1056,6 +1098,10 @@
+ 
+ int SPIFlash::enable_protection(uint32_t length)
+ {
++	if (_epcs) {
++		printError("EPCS: automatic protection changes are unsupported");
++		return -1;
++	}
+ 	/* flash device is not listed: can't know BPx position, nor
+ 	 * TB offset, nor TB non-volatile vs OTP */
+ 	if (!_flash_model) {
+diff --git a/src/spiFlash.hpp b/src/spiFlash.hpp
+--- a/src/spiFlash.hpp
++++ b/src/spiFlash.hpp
+@@ -186,12 +186,13 @@
+ 		FlashInterface *_spi;
+ 		int8_t _verbose;
+ 		uint32_t _jedec_id; /**< CHIP ID */
+-		flash_t *_flash_model; /**< detect flash model */
++		const flash_t *_flash_model; /**< detect flash model */
+ 		bool _unprotect; /**< allows to unprotect memory before write */
+ 		bool _must_relock;
+ 		uint8_t _status;
+ 		bool _use_4b_opcodes; /**< Use dedicated four-byte address commands at all addresses. */
+ 		bool _epcql1024;
++	bool _epcs = false;
+ };
+ 
+ #endif  // SRC_SPIFLASH_HPP_

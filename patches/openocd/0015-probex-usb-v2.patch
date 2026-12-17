@@ -1,0 +1,164 @@
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -25,7 +25,8 @@
+ 	HPM_PROBER_FEATURE_COUNT,
+ };
+ 
+-#define HPM_MAX_PAYLOAD 8192
++#define HPM_MAX_PAYLOAD 8180
++#define HPM_FRAME_HEADER 8U
+ #define HPM_EP_OUT 0x02
+ #define HPM_EP_IN 0x81
+ #define HPM_RAW_LEGACY_BITS 2048
+@@ -70,32 +71,56 @@
+ static uint32_t firmware_capabilities[2];
+ static bool capabilities_known[2];
+ 
++static uint16_t next_request_tag;
++static uint16_t reply_tags[2];
++static unsigned int reply_head, reply_count;
++
++static uint8_t hpm_wire_tunnel(uint8_t tunnel, uint8_t opcode)
++{
++	if (tunnel == 0 && opcode >= 0x28 && opcode <= 0x30)
++		return 3;
++	if (tunnel == 1 && (opcode == 0x32 || opcode == 0x33))
++		return 4;
++	return tunnel == 2 && transport_type == 2 ? 5 : tunnel;
++}
++
+ static int hpm_prober_send(uint8_t tunnel, const uint8_t *payload, unsigned int size)
+ {
+-	uint8_t frame[HPM_MAX_PAYLOAD + 4];
+-	int transferred = 0;
+-	if (size > max_payload || !size || failure || !device) {
++	uint8_t frame[HPM_FRAME_HEADER + HPM_MAX_PAYLOAD];
++	int transferred;
++	if (size > max_payload || !size || failure || !device || reply_count == ARRAY_SIZE(reply_tags))
+ 		return ERROR_FAIL;
+-	}
+-	frame[0] = tunnel;
++	if (++next_request_tag == 0)
++		next_request_tag = 1;
++	frame[0] = hpm_wire_tunnel(tunnel, payload[0]);
+ 	frame[1] = 0;
+-	frame[2] = size & 0xff;
+-	frame[3] = size >> 8;
+-	memcpy(frame + 4, payload, size);
+-	int length = size + 4;
++	buf_set_u32(frame + 2, 0, 16, next_request_tag);
++	const bool padded = size > 12 && ((tunnel == 0 && payload[0] == 0x2a) ||
++		(tunnel == 1 && (payload[0] == 0x13 || payload[0] == 0x1f || payload[0] == 0x28 || payload[0] == 0x2f)));
++	const unsigned int body = size - 1 + padded;
++	buf_set_u32(frame + 4, 0, 16, body);
++	frame[6] = payload[0];
++	frame[7] = 0;
++	if (padded) {
++		memcpy(frame + HPM_FRAME_HEADER, payload + 1, 11);
++		frame[HPM_FRAME_HEADER + 11] = 0;
++		memcpy(frame + HPM_FRAME_HEADER + 12, payload + 12, size - 12);
++	} else {
++		memcpy(frame + HPM_FRAME_HEADER, payload + 1, size - 1);
++	}
++	const int length = body + HPM_FRAME_HEADER;
+ 	int ret = jtag_libusb_bulk_write(device, HPM_EP_OUT, (char *)frame, length,
+ 		LIBUSB_TIMEOUT_MS, &transferred);
+-	if (ret != ERROR_OK || transferred != length) {
++	if (ret != ERROR_OK || transferred != length)
+ 		goto io_error;
+-	}
+-	/* The firmware terminates each request on a short packet, including ZLP. */
+ 	if (packet_size && length % packet_size == 0) {
+ 		ret = jtag_libusb_bulk_write(device, HPM_EP_OUT, (char *)frame, 0,
+ 			LIBUSB_TIMEOUT_MS, &transferred);
+-		if (ret != ERROR_OK) {
++		if (ret != ERROR_OK)
+ 			goto io_error;
+-		}
+ 	}
++	reply_tags[(reply_head + reply_count) % ARRAY_SIZE(reply_tags)] = next_request_tag;
++	reply_count++;
+ 	return ERROR_OK;
+ io_error:
+ 	LOG_ERROR("hpm_probex: USB write failed or was short; reconnect the probe");
+@@ -105,43 +130,42 @@
+ 
+ static int hpm_prober_receive(uint8_t tunnel, uint8_t opcode, uint8_t *reply, unsigned int *reply_size)
+ {
+-	uint8_t frame[HPM_MAX_PAYLOAD + 4];
++	uint8_t frame[HPM_FRAME_HEADER + HPM_MAX_PAYLOAD];
+ 	int transferred;
+ 	int ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame, sizeof(frame),
+ 		LIBUSB_TIMEOUT_MS, &transferred);
+-	if (ret != ERROR_OK || transferred < 6) {
++	if (ret != ERROR_OK || transferred < (int)HPM_FRAME_HEADER)
+ 		goto io_error;
+-	}
+-	unsigned int n = frame[2] | (frame[3] << 8);
+-	if (frame[0] != tunnel || (frame[1] & ~0x04) != 1 || n + 4 != (unsigned int)transferred ||
+-			n < 2 || frame[4] != opcode || n > *reply_size) {
+-		LOG_ERROR("hpm_probex: malformed response; reconnect the probe");
++	const unsigned int body = buf_get_u32(frame + 4, 0, 16);
++	const uint8_t status = frame[7];
++	if (!reply_count || buf_get_u32(frame + 2, 0, 16) != reply_tags[reply_head] ||
++			frame[0] != hpm_wire_tunnel(tunnel, opcode) || frame[6] != opcode ||
++			status > 0x0f || frame[1] != (status ? 5 : 1) ||
++			body + HPM_FRAME_HEADER != (unsigned int)transferred || body + 2 > *reply_size) {
++		LOG_ERROR("hpm_probex: malformed V2 response; reconnect the probe");
+ 		failure = 1;
+ 		return ERROR_FAIL;
+ 	}
+-	if (frame[5] != 0) {
+-		if (tunnel == 0 && opcode == 0x2b && frame[5] == 1)
++	reply_head = (reply_head + 1U) % ARRAY_SIZE(reply_tags);
++	reply_count--;
++	if (status != 0) {
++		if (tunnel == 0 && opcode == 0x2b && status == 1)
+ 			return ERROR_NOT_IMPLEMENTED;
+-		if (tunnel == 0 && opcode == 0x29 && frame[5] == 4)
++		if (tunnel == 0 && opcode == 0x29 && status == 4)
+ 			return ERROR_WAIT;
+-		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x",
+-			tunnel, opcode, frame[5]);
++		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x", tunnel, opcode, status);
+ 		return ERROR_FAIL;
+ 	}
+-	/* Missing extension words in older firmware describe no capabilities. */
+-	if (tunnel == 1 && opcode == 1 && n >= 27) {
+-		firmware_capabilities[0] = frame[13] | ((uint32_t)frame[14] << 8) |
+-			((uint32_t)frame[15] << 16) | ((uint32_t)frame[16] << 24);
++	reply[0] = opcode;
++	reply[1] = status;
++	memcpy(reply + 2, frame + HPM_FRAME_HEADER, body);
++	*reply_size = body + 2;
++	if (tunnel == 1 && opcode == 1 && *reply_size >= 27) {
++		firmware_capabilities[0] = buf_get_u32(reply + 9, 0, 32);
++		firmware_capabilities[1] = *reply_size >= 31 ? buf_get_u32(reply + 27, 0, 32) : 0;
+ 		capabilities_known[0] = true;
+ 		capabilities_known[1] = true;
+-		firmware_capabilities[1] = 0;
+-		if (n >= 31) {
+-			firmware_capabilities[1] = frame[31] | ((uint32_t)frame[32] << 8) |
+-				((uint32_t)frame[33] << 16) | ((uint32_t)frame[34] << 24);
+-		}
+ 	}
+-	memcpy(reply, frame + 4, n);
+-	*reply_size = n;
+ 	return ERROR_OK;
+ io_error:
+ 	LOG_ERROR("hpm_probex: USB read failed or was short; reconnect the probe");
+@@ -1414,10 +1438,12 @@
+ 			&transferred, 10) == 0 && transferred > 0) {
+ 		;
+ 	}
+-	uint8_t hello[] = { 1, 1, 1, 0, 0, 0x20 };
++	next_request_tag = 0;
++	reply_head = reply_count = 0;
++	uint8_t hello[] = { 1, 2, 2, 0, 0xf4, 0x1f };
+ 	uint8_t rep[32];
+ 	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(0, hello, sizeof(hello), rep, &n) != ERROR_OK || n != 11 || rep[2] != 1 ||
++	if (hpm_prober_exchange(0, hello, sizeof(hello), rep, &n) != ERROR_OK || n != 15 || rep[2] != 2 ||
+ 			(rep[5] | (rep[6] << 8)) < 64) {
+ 		LOG_ERROR("hpm_probex: incompatible protocol or payload limit");
+ 		goto release;

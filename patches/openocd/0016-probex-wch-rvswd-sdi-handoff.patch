@@ -1,0 +1,167 @@
+diff --git a/doc/openocd.texi b/doc/openocd.texi
+index a7eeae7..4ec21fa 100644
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2660,8 +2660,14 @@ hpm_probex transport cjtag
+ adapter speed 1000
+ @end example
+ 
+-@deffn {Config Command} {hpm_probex transport} jtag|cjtag
++@deffn {Config Command} {hpm_probex transport} jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long|wch-rvswd-from-sdi
+ Select the physical transport. The default is @option{jtag}.
++WCH transports require direct mode and one logical TAP without an expected
++IDCODE. Use @option{wch-rvswd-from-sdi} for a dual-wire target that starts in
++SDI. OpenOCD connects at an 8 MHz SDI reference, switches to short-frame RVSWD
++and applies @command{adapter speed} within the same USB session. On clean
++shutdown, OpenOCD switches the target back to SDI. Use @option{wch-rvswd} or
++@option{wch-rvswd-long} to attach to an already switched target.
+ @end deffn
+ 
+ @deffn {Config Command} {hpm_probex mode} direct|raw
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index 889dd45..5b3f56e 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -47,6 +47,8 @@ static int actual_khz = 1000;
+ static uint32_t configured_hz;
+ static uint8_t transport_type = 1;
+ static bool wch_long_frame;
++static bool wch_from_sdi;
++static bool wch_switched_from_sdi;
+ static uint8_t arm_bypass_ir;
+ static uint32_t arm_select;
+ static bool arm_select_valid;
+@@ -1307,6 +1309,49 @@ static const struct dap_ops hpm_arm_dap_ops = {
+ 	.sync = hpm_arm_sync,
+ };
+ 
++static int hpm_configure_transport(uint8_t type, uint32_t hz, bool long_frame, uint32_t *actual)
++{
++	uint8_t req[] = { 0x21, type, hz, hz >> 8, hz >> 16, hz >> 24, long_frame };
++	uint8_t rep[11];
++	unsigned int n = sizeof(rep);
++	if (hpm_prober_exchange(0, req, type == 6 ? sizeof(req) : sizeof(req) - 1, rep, &n) != ERROR_OK ||
++			n != sizeof(rep) || rep[2] != type)
++		return ERROR_FAIL;
++	*actual = buf_get_u32(rep + 7, 0, 32);
++	return ERROR_OK;
++}
++
++static int hpm_wch_switch_from_sdi(void)
++{
++	const uint32_t sdi_hz = 8000000;
++	uint32_t actual;
++	if (hpm_configure_transport(5, sdi_hz, false, &actual) != ERROR_OK || actual != sdi_hz)
++		return ERROR_FAIL;
++
++	const uint8_t cpbr[] = { 0x32, 0x7c };
++	uint8_t rep[6];
++	unsigned int n = sizeof(rep);
++	if (hpm_prober_exchange(1, cpbr, sizeof(cpbr), rep, &n) != ERROR_OK || n != sizeof(rep))
++		return ERROR_FAIL;
++	if ((buf_get_u32(rep + 2, 0, 32) & 0xffff8401U) != 0x11538401U) {
++		LOG_ERROR("hpm_probex: the SDI target did not report dual-wire support");
++		return ERROR_FAIL;
++	}
++
++	/* Keep both writes in order and configure RVSWD before releasing this USB session. */
++	const uint8_t shadow[] = { 0x33, 0x7e, 0x01, 0x04 };
++	const uint8_t commit[] = { 0x33, 0x7d, 0x03, 0x84 };
++	n = sizeof(rep);
++	if (hpm_prober_exchange(1, shadow, sizeof(shadow), rep, &n) != ERROR_OK || n != 2)
++		return ERROR_FAIL;
++	n = sizeof(rep);
++	if (hpm_prober_exchange(1, commit, sizeof(commit), rep, &n) != ERROR_OK || n != 2)
++		return ERROR_FAIL;
++
++	wch_switched_from_sdi = true;
++	return ERROR_OK;
++}
++
+ static int hpm_speed(int khz)
+ {
+ 	if (khz <= 0 || khz > INT_MAX / 1000) {
+@@ -1322,14 +1367,15 @@ static int hpm_speed(int khz)
+ 		actual_khz = khz;
+ 		return ERROR_OK;
+ 	}
+-	uint8_t req[] = { 0x21, transport_type, hz, hz >> 8, hz >> 16, hz >> 24, wch_long_frame };
+-	uint8_t rep[11];
+-	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(0, req, transport_type == 6 ? sizeof(req) : sizeof(req) - 1, rep, &n) != ERROR_OK ||
+-			n != sizeof(rep) || rep[2] != transport_type) {
++	if (wch_from_sdi && hpm_wch_switch_from_sdi() != ERROR_OK)
++		return ERROR_FAIL;
++
++	uint32_t got;
++	if (hpm_configure_transport(transport_type, hz, wch_long_frame, &got) != ERROR_OK) {
++		if (wch_switched_from_sdi)
++			LOG_ERROR("hpm_probex: RVSWD attach failed after switching the target from SDI");
+ 		return ERROR_FAIL;
+ 	}
+-	uint32_t got = rep[7] | ((uint32_t)rep[8] << 8) | ((uint32_t)rep[9] << 16) | ((uint32_t)rep[10] << 24);
+ 	actual_khz = got / 1000;
+ 	configured_hz = got;
+ 	configured = true;
+@@ -1409,6 +1455,7 @@ static int hpm_init(void)
+ 	static const uint16_t vids[] = { 0x34b7, 0x34b7, 0 };
+ 	static const uint16_t pids[] = { 0x8003, 0xe001, 0 };
+ 	failure = 0;
++	wch_switched_from_sdi = false;
+ 	arm_bulk_checked = false;
+ 	arm_bulk_supported = false;
+ 	configured = false;
+@@ -1503,8 +1550,18 @@ fail:
+ }
+ static int hpm_quit(void)
+ {
++	int result = ERROR_OK;
+ 	if (device) {
+ 		if (!failure) {
++			if (wch_switched_from_sdi && configured) {
++				uint32_t shadow = 0x5aa58401, commit = 0x5aa58403;
++				if (hpm_dmi(true, 0x7e, &shadow) == ERROR_OK && hpm_dmi(true, 0x7d, &commit) == ERROR_OK) {
++					LOG_INFO("hpm_probex: switched the target back to WCH SDI");
++				} else {
++					LOG_ERROR("hpm_probex: could not switch the target back to WCH SDI");
++					result = ERROR_FAIL;
++				}
++			}
+ 			uint8_t req[] = { 0x23 }, rep[16];
+ 			unsigned int n = sizeof(rep);
+ 			hpm_prober_exchange(0, req, sizeof(req), rep, &n);
+@@ -1514,7 +1571,7 @@ static int hpm_quit(void)
+ 		device = NULL;
+ 	}
+ 	memset(capabilities_known, 0, sizeof(capabilities_known));
+-	return ERROR_OK;
++	return result;
+ }
+ /* The adapter's DMI bridge is required for operation; these switches control
+  * only the optional probe-side memory offloads. */
+@@ -1576,12 +1633,14 @@ COMMAND_HANDLER(hpm_transport_command)
+ 		transport_type = 2;
+ 	} else if (!strcmp(CMD_ARGV[0], "wch-sdi")) {
+ 		transport_type = 5;
+-	} else if (!strcmp(CMD_ARGV[0], "wch-rvswd") || !strcmp(CMD_ARGV[0], "wch-rvswd-long")) {
++	} else if (!strcmp(CMD_ARGV[0], "wch-rvswd") || !strcmp(CMD_ARGV[0], "wch-rvswd-long") ||
++			!strcmp(CMD_ARGV[0], "wch-rvswd-from-sdi")) {
+ 		transport_type = 6;
+ 		wch_long_frame = !strcmp(CMD_ARGV[0], "wch-rvswd-long");
+ 	} else {
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
++	wch_from_sdi = !strcmp(CMD_ARGV[0], "wch-rvswd-from-sdi");
+ 	return ERROR_OK;
+ }
+ COMMAND_HANDLER(hpm_mode_command)
+@@ -1668,7 +1727,8 @@ static const struct command_registration hpm_subcommands[] = {
+ 	{ .name = "feature", .handler = hpm_feature_command, .mode = COMMAND_ANY,
+ 	  .help = "Query or enable probe-side memory offloads", .usage = "[sba|progbuf|abstract [on|off]]" },
+ 	{ .name = "transport", .handler = hpm_transport_command, .mode = COMMAND_CONFIG,
+-	  .help = "Select physical four-wire JTAG or two-wire cJTAG", .usage = "jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long" },
++	  .help = "Select JTAG, cJTAG, or a WCH direct transport",
++	  .usage = "jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long|wch-rvswd-from-sdi" },
+ 	{ .name = "mode", .handler = hpm_mode_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Force raw JTAG scans or use direct probe operations", .usage = "raw|direct" },
+ 	{ .name = "arm_bypass_ir", .handler = hpm_arm_bypass_ir_command, .mode = COMMAND_CONFIG,

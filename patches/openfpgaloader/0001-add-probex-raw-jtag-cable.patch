@@ -1,0 +1,402 @@
+diff --git a/99-openfpgaloader.rules b/99-openfpgaloader.rules
+index 5aee89c..c0548b6 100644
+--- a/99-openfpgaloader.rules
++++ b/99-openfpgaloader.rules
+@@ -7,6 +7,9 @@ SUBSYSTEM=="gpio", MODE="0664", GROUP="plugdev", TAG+="uaccess"
+ 
+ SUBSYSTEM!="usb|tty|hidraw", GOTO="openfpgaloader_rules_end"
+ 
++# HPMicro ProbeX
++ATTRS{idVendor}=="34b7", ATTRS{idProduct}=="8003", MODE="664", GROUP="plugdev", TAG+="uaccess"
++
+ # Original FT232/FT245 VID:PID
+ ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", MODE="664", GROUP="plugdev", TAG+="uaccess"
+ 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5c13416..f12adb8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -46,6 +46,7 @@ if (NOT WINDOWS_CROSSCOMPILE)
+ else()
+ 	option(ENABLE_CMSISDAP     "enable cmsis DAP interface (requires hidapi)" OFF)
+ endif()
++option(ENABLE_PROBEX           "enable HPMicro ProbeX cable (requires libUSB)" ${ENABLE_CABLE_ALL})
+ option(ENABLE_DIRTYJTAG        "enable dirtyJtag cable (requires libUSB)"     ${ENABLE_CABLE_ALL})
+ option(ENABLE_ESP_USB          "enable ESP32S3 cable (requires libUSB)"       ${ENABLE_CABLE_ALL})
+ option(ENABLE_JLINK            "enable JLink cable (requires libUSB)"         ${ENABLE_CABLE_ALL})
+@@ -122,11 +123,11 @@ endif(ENABLE_FTDI_BASED_CABLE OR ENABLE_USB_BLASTERI OR ENABLE_XILINX_VIRTUAL_CA
+ # Only adds libusb as dependency when a cable need this library
+ if (ENABLE_DFU OR ENABLE_ANLOGIC_CABLE OR ENABLE_CH347 OR ENABLE_DIRTYJTAG
+ 		OR ENABLE_ESP_USB OR ENABLE_JLINK OR ENABLE_GOWIN_GWU2X OR USE_FX2_LL OR ENABLE_USB_SCAN
+-		OR ENABLE_CMSISDAP_V2 OR ENABLE_DIGILENT_ADEPT)
++		OR ENABLE_CMSISDAP_V2 OR ENABLE_DIGILENT_ADEPT OR ENABLE_PROBEX)
+ 	set(USE_LIBUSB ON)
+ endif()
+ 
+-if (ENABLE_USB_SCAN OR ENABLE_GOWIN_GWU2X)
++if (ENABLE_USB_SCAN OR ENABLE_GOWIN_GWU2X OR ENABLE_PROBEX)
+ 	set(USE_LIBUSB_LL ON)
+ endif()
+ 
+@@ -548,6 +549,13 @@ list(APPEND OPENFPGALOADER_HEADERS src/digilentAdept.hpp)
+ add_definitions(-DENABLE_DIGILENT_ADEPT)
+ endif()
+ 
++# HPMicro ProbeX
++if (ENABLE_PROBEX)
++list(APPEND OPENFPGALOADER_SOURCE src/probexJtag.cpp)
++list(APPEND OPENFPGALOADER_HEADERS src/probexJtag.hpp)
++add_definitions(-DENABLE_PROBEX=1)
++endif()
++
+ # dirtyJtag
+ if (ENABLE_DIRTYJTAG)
+ list(APPEND OPENFPGALOADER_SOURCE  src/dirtyJtag.cpp)
+diff --git a/src/cable.hpp b/src/cable.hpp
+index 1290c2f..5b3aada 100644
+--- a/src/cable.hpp
++++ b/src/cable.hpp
+@@ -19,6 +19,7 @@ enum communication_type {
+ 	MODE_FTDI_BITBANG,     /*! used with ft232RL/ft231x */
+ 	MODE_FTDI_SERIAL,      /*! ft2232, ft232H */
+ 	MODE_JLINK,            /*! ft2232, ft232H */
++	MODE_PROBEX,           /*! HPMicro ProbeX Raw JTAG */
+ 	MODE_DIRTYJTAG,        /*! JTAG probe firmware for STM32F1 */
+ 	MODE_USBBLASTER,       /*! JTAG probe firmware for USBBLASTER */
+ 	MODE_CMSISDAP,         /*! CMSIS-DAP JTAG probe */
+@@ -107,6 +108,7 @@ static std::map <std::string, cable_t> cable_list = {
+ 	{"digilent_hs2",       FTDI_SER(0x0403, 0x6014, FTDI_INTF_A, 0xe8, 0xeb, 0x00, 0x60)},
+ 	{"digilent_hs3",       FTDI_SER(0x0403, 0x6014, FTDI_INTF_A, 0x88, 0x8B, 0x20, 0x30)},
+ 	{"digilent_ad",        FTDI_SER(0x0403, 0x6014, FTDI_INTF_A, 0x08, 0x0B, 0x80, 0x80)},
++	{"probex",             CABLE_DEF(MODE_PROBEX, 0x34b7, 0x8003                        )},
+ 	{"dirtyJtag",          CABLE_DEF(MODE_DIRTYJTAG, 0x1209, 0xC0CA                    )},
+ 	{"esp32s3",            CABLE_DEF(MODE_ESP, 0x303a, 0x1001                          )},
+ 	{"efinix_spi_ft4232",  FTDI_SER(0x0403, 0x6011, FTDI_INTF_A, 0x08, 0x8B, 0x00, 0x00)},
+diff --git a/src/jtag.cpp b/src/jtag.cpp
+index 25460e9..be0c192 100644
+--- a/src/jtag.cpp
++++ b/src/jtag.cpp
+@@ -39,6 +39,9 @@
+ #ifdef ENABLE_CMSISDAP
+ #include "cmsisDAP.hpp"
+ #endif
++#ifdef ENABLE_PROBEX
++#include "probexJtag.hpp"
++#endif
+ #ifdef ENABLE_DIRTYJTAG
+ #include "dirtyJtag.hpp"
+ #endif
+@@ -144,6 +147,13 @@ Jtag::Jtag(const cable_t &cable,
+ #else
+ 		std::cerr << "Jtag: support for CH347 cable was not enabled at compile time" << std::endl;
+ 		throw std::exception();
++#endif
++		break;
++	case MODE_PROBEX:
++#ifdef ENABLE_PROBEX
++		_jtag = new ProbeXJtag(clkHZ, verbose, cable, serial);
++#else
++		throw std::runtime_error("ProbeX support was not enabled at compile time");
+ #endif
+ 		break;
+ 	case MODE_DIRTYJTAG:
+diff --git a/src/main.cpp b/src/main.cpp
+index f8ba4e8..bec797d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -278,8 +278,8 @@ int main(int argc, char **argv)
+ 
+ 	if (!args.usb_serial_num.empty()) {
+ 		if (cable.type != MODE_FTDI_SERIAL && cable.type != MODE_FTDI_BITBANG &&
+-			cable.type != MODE_ESP && cable.type != MODE_DIRTYJTAG){
+-			printError("Error: usb-serial-num param is for FTDI, esp32s3 and dirtyJtag cables.");
++			cable.type != MODE_ESP && cable.type != MODE_DIRTYJTAG && cable.type != MODE_PROBEX) {
++			printError("Error: usb-serial-num param is for FTDI, esp32s3, dirtyJtag and ProbeX cables.");
+ 			return EXIT_FAILURE;
+ 		}
+ 	}
+diff --git a/src/probexJtag.cpp b/src/probexJtag.cpp
+new file mode 100644
+index 0000000..e95856c
+--- /dev/null
++++ b/src/probexJtag.cpp
+@@ -0,0 +1,233 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "probexJtag.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <stdexcept>
++
++namespace {
++constexpr uint8_t control = 0;
++constexpr uint8_t raw_jtag = 2;
++constexpr unsigned max_payload = 8192;
++constexpr uint8_t out_ep = 0x02;
++constexpr uint8_t in_ep = 0x81;
++constexpr int timeout_ms = 5000;
++
++unsigned load16(const uint8_t *bytes)
++{
++	return unsigned(bytes[0]) | (unsigned(bytes[1]) << 8);
++}
++
++uint32_t load32(const uint8_t *bytes)
++{
++	return load16(bytes) | (uint32_t(load16(bytes + 2)) << 16);
++}
++
++constexpr uint8_t spread[] = {
++	0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
++	0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
++};
++}
++
++ProbeXJtag::ProbeXJtag(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial)
++	: libusb_ll(0, 0, verbose)
++{
++	if ((cable.bus_addr == 0) != (cable.device_addr == 0))
++		throw std::runtime_error("ProbeX: specify both USB bus and device address");
++	const int found = get_devices_list(cable.vid, cable.pid, cable.bus_addr, cable.device_addr, serial, false);
++	if (found != 1)
++		throw std::runtime_error(found > 1 ? "ProbeX: select a USB device" : "ProbeX: USB device not found");
++
++	auto *device = usb_dev_list().front();
++	if (libusb_open(device, &_dev_handle) != 0 || libusb_claim_interface(_dev_handle, 0) != 0)
++		throw std::runtime_error("ProbeX: cannot open or claim USB interface 0");
++
++	const int packet_size = libusb_get_max_packet_size(device, out_ep);
++	if (packet_size <= 0)
++		throw std::runtime_error("ProbeX: cannot read USB OUT packet size");
++	_packet_size = packet_size;
++
++	const auto hello = command(control, {1, 1, 1, 0, 0, 0x20}, 11);
++	const auto info = command(raw_jtag, {1, 1}, 42);
++	const unsigned limit = std::min(max_payload, load16(&hello[5]));
++	if (limit < 8 || !(load32(&info[6]) & 1))
++		throw std::runtime_error("ProbeX: packed Raw JTAG unavailable");
++	_chunk_bits = std::min(load16(&info[4]), 4 * (limit - 4)) & ~7U;
++	if (!_chunk_bits)
++		throw std::runtime_error("ProbeX: invalid Raw JTAG scan limit");
++
++	const auto available = [&info](unsigned bit) {
++		return info[10 + bit / 8] & (1U << (bit % 8));
++	};
++	constexpr unsigned sub_mhz_khz[] = {100, 125, 200, 250, 300, 400, 500, 600, 700, 750, 800, 900};
++	for (unsigned i = 0; i < 12; ++i)
++		if (available(101 + i))
++			_rates.push_back(sub_mhz_khz[i] * 1000);
++	if (_rates.empty() && available(0))
++		_rates.push_back(100000);
++	for (unsigned mhz = 1; mhz <= 100; ++mhz)
++		if (available(mhz))
++			_rates.push_back(mhz * 1000000);
++	if (_rates.empty())
++		throw std::runtime_error("ProbeX: no four-wire JTAG clocks advertised");
++
++	_clkHZ = 0;
++	setClkFreq(hz);
++}
++
++ProbeXJtag::~ProbeXJtag()
++{
++	if (_healthy) {
++		try {
++			command(control, {0x23}, 2);
++		} catch (...) {
++			// An unplugged or stalled probe can no longer receive release.
++		}
++	}
++	libusb_release_interface(_dev_handle, 0);
++}
++
++int ProbeXJtag::setClkFreq(uint32_t hz)
++{
++	auto it = std::upper_bound(_rates.begin(), _rates.end(), hz ? hz : 1000000);
++	if (it == _rates.begin())
++		throw std::runtime_error("ProbeX: requested JTAG rate below the supported minimum");
++	const uint32_t rate = *--it;
++	// Firmware CONFIGURE resets the physical TAP.
++	if (_scanned && rate < _clkHZ)
++		throw std::runtime_error("ProbeX: reconnect with a lower --freq to avoid resetting the live TAP");
++	if (_scanned || rate == _clkHZ)
++		return _clkHZ;
++	const auto reply = command(control, {0x21, 1, uint8_t(rate), uint8_t(rate >> 8),
++					     uint8_t(rate >> 16), uint8_t(rate >> 24)}, 11);
++	if (reply[2] != 1 || load32(&reply[7]) != rate)
++		throw std::runtime_error("ProbeX: unexpected JTAG clock response");
++	return _clkHZ = rate;
++}
++
++void ProbeXJtag::send(uint8_t tunnel, const Bytes &payload)
++{
++	Bytes packet{tunnel, 0, uint8_t(payload.size()), uint8_t(payload.size() >> 8)};
++	packet.insert(packet.end(), payload.begin(), payload.end());
++	int sent = 0;
++	if (!_healthy || !bulk_write(out_ep, packet.data(), packet.size(), &sent, timeout_ms) ||
++	    size_t(sent) != packet.size() ||
++	    (packet.size() % _packet_size == 0 &&
++	     (!bulk_write(out_ep, packet.data(), 0, &sent, timeout_ms) || sent != 0))) {
++		_healthy = false;
++		throw std::runtime_error("ProbeX: USB OUT failed");
++	}
++}
++
++ProbeXJtag::Bytes ProbeXJtag::receive(uint8_t tunnel, uint8_t opcode)
++{
++	const auto read = [this]() {
++		std::array<uint8_t, max_payload + 4> buffer;
++		int count = 0;
++		if (!bulk_read(in_ep, buffer.data(), buffer.size(), &count, timeout_ms) || count <= 0) {
++			_healthy = false;
++			throw std::runtime_error("ProbeX: USB IN failed");
++		}
++		_pending.insert(_pending.end(), buffer.begin(), buffer.begin() + count);
++	};
++	while (_pending.size() < 4)
++		read();
++	const unsigned size = load16(&_pending[2]);
++	if (_pending[0] != tunnel || (_pending[1] != 1 && _pending[1] != 5) || size < 2 || size > max_payload) {
++		_healthy = false;
++		throw std::runtime_error("ProbeX: invalid USB reply header");
++	}
++	while (_pending.size() < 4 + size)
++		read();
++	Bytes reply(_pending.begin() + 4, _pending.begin() + 4 + size);
++	_pending.erase(_pending.begin(), _pending.begin() + 4 + size);
++	if (reply[0] != opcode) {
++		_healthy = false;
++		throw std::runtime_error("ProbeX: unexpected reply opcode");
++	}
++	return reply;
++}
++
++ProbeXJtag::Bytes ProbeXJtag::command(uint8_t tunnel, const Bytes &payload, size_t reply_size)
++{
++	send(tunnel, payload);
++	auto reply = receive(tunnel, payload[0]);
++	if (reply.size() != reply_size || reply[1] != 0)
++		throw std::runtime_error("ProbeX: command " + std::to_string(payload[0]) +
++					 " failed with status " + std::to_string(reply[1]));
++	return reply;
++}
++
++void ProbeXJtag::shift(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len,
++		       bool tms_level, bool tdi_level, bool end)
++{
++	if (!len)
++		return;
++	_scanned = true;
++	uint32_t sent = 0;
++	uint32_t received = 0;
++	const auto enqueue = [&]() {
++		const unsigned bits = std::min(_chunk_bits, len - sent);
++		Bytes request(4 + (bits + 3) / 4);
++		request[0] = 2;
++		request[2] = uint8_t(bits);
++		request[3] = uint8_t(bits >> 8);
++		for (unsigned i = 0; i < (bits + 3) / 4; ++i) {
++			const unsigned byte = sent / 8 + i / 2;
++			const unsigned offset = (i & 1) * 4;
++			const unsigned ms = tms ? (tms[byte] >> offset) & 15 : (tms_level ? 15 : 0);
++			const unsigned di = tdi ? (tdi[byte] >> offset) & 15 : (tdi_level ? 15 : 0);
++			request[4 + i] = (spread[ms] << 1) | spread[di];
++		}
++		if (end && bits == len - sent)
++			request.back() |= 2U << (2 * ((bits - 1) & 3));
++		send(raw_jtag, request);
++		sent += bits;
++	};
++
++	enqueue();
++	if (sent < len)
++		enqueue();
++	bool scan_failed = false;
++	while (received < sent) {
++		const unsigned bits = std::min(_chunk_bits, len - received);
++		const unsigned bytes = (bits + 7) / 8;
++		const auto reply = receive(raw_jtag, 2);
++		if (reply[1] != 0 || reply.size() != 4 + bytes || load16(&reply[2]) != bits)
++			scan_failed = true;
++		else if (tdo)
++			std::memcpy(tdo + received / 8, reply.data() + 4, bytes);
++		received += bits;
++		if (!scan_failed && sent < len)
++			enqueue();
++	}
++	if (scan_failed)
++		throw std::runtime_error("ProbeX: Raw JTAG scan failed");
++	if (tdo && len % 8)
++		tdo[len / 8] &= (1U << (len % 8)) - 1;
++}
++
++int ProbeXJtag::writeTMS(const uint8_t *tms, uint32_t len, bool, uint8_t tdi)
++{
++	shift(tms, nullptr, nullptr, len, false, tdi, false);
++	return len;
++}
++
++int ProbeXJtag::writeTDI(const uint8_t *tdi, uint8_t *tdo, uint32_t len, bool end)
++{
++	shift(nullptr, tdi, tdo, len, false, false, end);
++	return len;
++}
++
++bool ProbeXJtag::writeTMSTDI(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len)
++{
++	shift(tms, tdi, tdo, len, false, false, false);
++	return true;
++}
++
++int ProbeXJtag::toggleClk(uint8_t tms, uint8_t tdi, uint32_t len)
++{
++	shift(nullptr, nullptr, nullptr, len, tms, tdi, false);
++	return len;
++}
+diff --git a/src/probexJtag.hpp b/src/probexJtag.hpp
+new file mode 100644
+index 0000000..644fda0
+--- /dev/null
++++ b/src/probexJtag.hpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef SRC_PROBEXJTAG_HPP_
++#define SRC_PROBEXJTAG_HPP_
++
++#include "jtagInterface.hpp"
++#include "libusb_ll.hpp"
++
++class ProbeXJtag : public JtagInterface, private libusb_ll {
++ public:
++	ProbeXJtag(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial);
++	~ProbeXJtag() override;
++
++	int setClkFreq(uint32_t hz) override;
++	int writeTMS(const uint8_t *tms, uint32_t len, bool flush_buffer, uint8_t tdi) override;
++	int writeTDI(const uint8_t *tdi, uint8_t *tdo, uint32_t len, bool end) override;
++	bool writeTMSTDI(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len) override;
++	int toggleClk(uint8_t tms, uint8_t tdi, uint32_t len) override;
++	int get_buffer_size() override { return 2 * _chunk_bits / 8; }
++	uint32_t preferred_xfer_bits(uint32_t) override { return 2 * _chunk_bits; }
++	bool isFull() override { return false; }
++	int flush() override { return 0; }
++
++ private:
++	using Bytes = std::vector<uint8_t>;
++
++	void send(uint8_t tunnel, const Bytes &payload);
++	Bytes receive(uint8_t tunnel, uint8_t opcode);
++	Bytes command(uint8_t tunnel, const Bytes &payload, size_t reply_size);
++	void shift(const uint8_t *tms, const uint8_t *tdi, uint8_t *tdo, uint32_t len,
++		   bool tms_level, bool tdi_level, bool end);
++
++	Bytes _pending;
++	std::vector<uint32_t> _rates;
++	unsigned _packet_size = 0;
++	uint32_t _chunk_bits = 0;
++	bool _scanned = false;
++	bool _healthy = true;
++};
++
++#endif  // SRC_PROBEXJTAG_HPP_

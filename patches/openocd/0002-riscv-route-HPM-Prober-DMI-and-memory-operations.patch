@@ -1,0 +1,447 @@
+From de0c23209622718d9fc1cce506491a36ef7c7c3b Mon Sep 17 00:00:00 2001
+From: Fan YANG <helloeagleyang@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 15:02:31 +0800
+Subject: [PATCH 2/3] riscv: route HPM Prober DMI and memory operations
+
+Route DMI batches through the probe and offload eligible SBA, Program Buffer, and abstract memory transfers when the selected method and advertised firmware capabilities permit it. Respect runtime feature switches and avoid replaying failed transfers that may have side effects.
+---
+ src/target/riscv/batch.c     |  44 ++++++++
+ src/target/riscv/riscv-013.c | 207 +++++++++++++++++++++++++++++++++++
+ src/target/riscv/riscv-013.h |   3 +
+ src/target/riscv/riscv.c     |  48 +++++++-
+ 4 files changed, 296 insertions(+), 6 deletions(-)
+
+diff --git a/src/target/riscv/batch.c b/src/target/riscv/batch.c
+index 5acbddaf3..9aad15e6f 100644
+--- a/src/target/riscv/batch.c
++++ b/src/target/riscv/batch.c
+@@ -9,6 +9,7 @@
+ #include "debug_reg_printer.h"
+ #include "riscv.h"
+ #include "field_helpers.h"
++#include <jtag/drivers/hpm_prober.h>
+ 
+ // TODO: DTM_DMI_MAX_ADDRESS_LENGTH should be reduced to 32 (per the debug spec)
+ #define DTM_DMI_MAX_ADDRESS_LENGTH	((1<<DTM_DTMCS_ABITS_LENGTH)-1)
+@@ -285,6 +286,49 @@ int riscv_batch_run_from(struct riscv_batch *batch, size_t start_idx,
+ 	assert(!batch->was_run || riscv_batch_was_scan_busy(batch, start_idx));
+ 	assert(start_idx == 0 || !riscv_batch_was_scan_busy(batch, start_idx - 1));
+ 
++	if (hpm_probex_active()) {
++		/* Firmware performs each transaction to completion. Recreate the
++		 * one-scan DMI pipeline expected by OpenOCD's batch code. */
++		uint32_t previous_data = 0, previous_address = 0;
++		unsigned int abits = riscv_get_dmi_address_bits(batch->target);
++		if (abits > 32 || bscan_tunnel_ir_width != 0 || start_idx != 0)
++			return ERROR_NOT_IMPLEMENTED;
++		for (size_t i = start_idx; i < batch->used_scans; ++i) {
++			struct scan_field *field = &batch->fields[i];
++			uint32_t op = buf_get_u32(field->out_value, DTM_DMI_OP_OFFSET, DTM_DMI_OP_LENGTH);
++			uint32_t address = buf_get_u32(field->out_value, DTM_DMI_ADDRESS_OFFSET, abits);
++			uint32_t data = buf_get_u32(field->out_value, DTM_DMI_DATA_OFFSET, DTM_DMI_DATA_LENGTH);
++			if (field->in_value) {
++				memset(field->in_value, 0, DIV_ROUND_UP(field->num_bits, 8));
++				buf_set_u32(field->in_value, DTM_DMI_DATA_OFFSET, DTM_DMI_DATA_LENGTH, previous_data);
++				buf_set_u32(field->in_value, DTM_DMI_ADDRESS_OFFSET, abits, previous_address);
++			}
++			previous_data = 0;
++			previous_address = address;
++			if (op == DTM_DMI_OP_READ || op == DTM_DMI_OP_WRITE) {
++				uint8_t request[9] = {op == DTM_DMI_OP_READ ? 0x03 : 0x04};
++				uint8_t reply[8];
++				unsigned int reply_size = sizeof(reply);
++				buf_set_u32(request + 1, 0, 32, address);
++				buf_set_u32(request + 5, 0, 32, data);
++				if (hpm_probex_exchange(1, request, op == DTM_DMI_OP_READ ? 5 : 9,
++						reply, &reply_size) != ERROR_OK)
++					return ERROR_FAIL;
++				if (op == DTM_DMI_OP_READ) {
++					if (reply_size < 6)
++						return ERROR_FAIL;
++					previous_data = buf_get_u32(reply + 2, 0, 32);
++				}
++			} else if (op != DTM_DMI_OP_NOP) {
++				return ERROR_FAIL;
++			}
++		}
++		batch->was_run = true;
++		batch->last_scan_delay = get_delay(batch, batch->used_scans - 1,
++				delays, resets_delays, reset_delays_after);
++		return ERROR_OK;
++	}
++
+ 	if (batch->was_run)
+ 		add_idle_before_batch(batch, start_idx, delays);
+ 
+diff --git a/src/target/riscv/riscv-013.c b/src/target/riscv/riscv-013.c
+index 48ea26b09..51d973585 100644
+--- a/src/target/riscv/riscv-013.c
++++ b/src/target/riscv/riscv-013.c
+@@ -33,6 +33,7 @@
+ #include "batch.h"
+ #include "debug_reg_printer.h"
+ #include "field_helpers.h"
++#include <jtag/drivers/hpm_prober.h>
+ 
+ static int riscv013_on_step_or_resume(struct target *target, bool step);
+ static int riscv013_step_or_resume_current_hart(struct target *target,
+@@ -404,6 +405,8 @@ static uint32_t set_dmcontrol_hartsel(uint32_t initial, int hart_index)
+ 
+ static void select_dmi(struct jtag_tap *tap)
+ {
++	if (hpm_probex_active())
++		return;
+ 	if (bscan_tunnel_ir_width != 0) {
+ 		select_dmi_via_bscan(tap);
+ 		return;
+@@ -4658,6 +4661,209 @@ access_memory_abstract(struct target *target, const struct riscv_mem_access_args
+ 			write_memory_abstract(target, args);
+ }
+ 
++static int
++riscv013_hpm_bulk_memory(struct target *target, const struct riscv_mem_access_args args,
++		enum hpm_probex_feature method)
++{
++	/* Firmware commands can refresh its DM cache and select hart 0.
++	 * Mark OpenOCD's shared selection unknown even on a failed transfer. */
++	dm013_info_t *dm = get_dm(target);
++	if (!dm)
++		return ERROR_FAIL;
++	uint8_t request[8192], reply[8192];
++	uint32_t remaining = args.count;
++	target_addr_t address = args.address;
++	const bool read = riscv_mem_access_is_read(args);
++	uint8_t *read_buffer = args.read_buffer;
++	const uint8_t *write_buffer = args.write_buffer;
++	unsigned int max_payload = hpm_probex_max_payload();
++	if (max_payload <= 12 || (max_payload - 12) / args.size == 0)
++		return ERROR_FAIL;
++	while (remaining) {
++		uint32_t count = MIN(remaining, MIN(8176U, max_payload - 12) / args.size);
++		unsigned int length = count * args.size;
++		memset(request, 0, 12);
++		switch (method) {
++		case HPM_PROBER_FEATURE_PROGBUF: request[0] = read ? 0x1e : 0x1f; break;
++		case HPM_PROBER_FEATURE_SBA: request[0] = read ? 0x27 : 0x28; break;
++		case HPM_PROBER_FEATURE_ABSTRACT: request[0] = read ? 0x2e : 0x2f; break;
++		default: return ERROR_FAIL;
++		}
++		request[1] = args.size;
++		buf_set_u32(request + 2, 0, 16, count);
++		buf_set_u64(request + 4, 0, 64, address);
++		if (!read)
++			memcpy(request + 12, write_buffer, length);
++		unsigned int reply_size = sizeof(reply);
++		int result = hpm_probex_exchange(1, request, read ? 12 : 12 + length,
++				reply, &reply_size);
++		dm->current_hartid = HART_INDEX_UNKNOWN;
++		if (result != ERROR_OK || (read ? reply_size != length + 2 : reply_size != 2)) {
++			/* A failed firmware command may leave an abstract operation busy. */
++			dm->abstract_cmd_maybe_busy = true;
++			return ERROR_FAIL;
++		}
++		if (read) {
++			memcpy(read_buffer, reply + 2, length);
++			read_buffer += length;
++		} else {
++			write_buffer += length;
++		}
++		address += length;
++		remaining -= count;
++		keep_alive();
++	}
++	return ERROR_OK;
++}
++
++/* Firmware may refresh its DM state and select hart 0. Its high-level
++ * operations must first select the requested hart, even after a raw DMI write. */
++static int riscv013_hpm_select_hart(struct target *target)
++{
++	dm013_info_t *dm = get_dm(target);
++	if (!dm || target->coreid < 0)
++		return ERROR_FAIL;
++	uint8_t request[5] = {0x06}, reply[16];
++	unsigned int reply_size = sizeof(reply);
++	buf_set_u32(request + 1, 0, 32, target->coreid);
++	int result = hpm_probex_exchange(1, request, sizeof(request), reply, &reply_size);
++	dm->current_hartid = HART_INDEX_UNKNOWN;
++	if (result != ERROR_OK || reply_size != 11 ||
++			buf_get_u32(reply + 2, 0, 32) != (uint32_t)target->coreid) {
++		dm->abstract_cmd_maybe_busy = true;
++		return ERROR_FAIL;
++	}
++	return ERROR_OK;
++}
++
++/* The firmware may change the selected hart and overwrite the program buffer.
++ * Use this only at the outer memory boundary, not while OpenOCD is executing
++ * an abstract command or has active program-buffer scratch operations. */
++static int riscv013_hpm_progbuf_memory(struct target *target,
++		const struct riscv_mem_access_args args)
++{
++	dm013_info_t *dm = get_dm(target);
++	if (!dm || dm013_select_target(target) != ERROR_OK)
++		return ERROR_FAIL;
++
++	riscv_reg_t mstatus = 0, mstatus_old = 0, mstatush = 0, mstatush_old = 0;
++	riscv_reg_t dcsr = 0, dcsr_old = 0;
++	if (modify_privilege_progbuf(target, &mstatus, &mstatus_old, &mstatush,
++			&mstatush_old, &dcsr, &dcsr_old, args.mode) != ERROR_OK)
++		return ERROR_FAIL;
++
++	const bool read = riscv_mem_access_is_read(args);
++	int result = read ? execute_autofence(target) : ERROR_OK;
++	if (result == ERROR_OK) {
++		result = riscv013_hpm_select_hart(target);
++		if (result == ERROR_OK) {
++			LOG_TARGET_DEBUG(target, "Using HPM Prober high-level Program Buffer memory");
++			result = riscv013_hpm_bulk_memory(target, args, HPM_PROBER_FEATURE_PROGBUF);
++		}
++		/* Invalidate on success and failure: firmware may have overwritten it. */
++		riscv013_invalidate_cached_progbuf(target);
++		/* Match OpenOCD's Program Buffer write path: synchronize instruction
++		 * and data accesses after writes, including after an error. */
++		if (!read && execute_autofence(target) != ERROR_OK)
++			result = ERROR_FAIL;
++	}
++	if (restore_privilege_progbuf(target, mstatus, mstatus_old,
++			mstatush, mstatush_old, dcsr, dcsr_old) != ERROR_OK)
++		return ERROR_FAIL;
++	return result;
++}
++
++int riscv013_hpm_progbuf_outer_memory(struct target *target, const struct riscv_mem_access_args args)
++{
++	RISCV_INFO(r);
++	if (hpm_probex_active() && hpm_probex_feature_enabled(HPM_PROBER_FEATURE_PROGBUF) &&
++			target->dbgbase == 0 && args.count &&
++			target->state == TARGET_HALTED && r->num_enabled_mem_access_methods &&
++			r->mem_access_methods[0] == RISCV_MEM_ACCESS_PROGBUF &&
++			args.mode == RISCV_MODE_M && args.increment == args.size &&
++			(args.size == 1 || args.size == 2 || args.size == 4 || args.size == 8) &&
++			args.address % args.size == 0 &&
++			(uint64_t)args.count * args.size - 1 <= UINT64_MAX - args.address &&
++			is_mem_access_ok(mem_should_skip_progbuf(target, args))) {
++		RISCV013_INFO(info);
++		/* Firmware XLEN discovery requires two abstract data registers, and
++		 * its Program Buffer engine requires two actual buffer words. */
++		if (info->datacount < 2 || info->progbufsize < 2 || target->coreid < 0 ||
++				(riscv_xlen(target) == 32 &&
++				 args.address + (uint64_t)args.count * args.size - 1 > UINT32_MAX))
++			return ERROR_NOT_IMPLEMENTED;
++		uint8_t request = 0x01, reply[64];
++		unsigned int reply_size = sizeof(reply);
++		if (hpm_probex_exchange(1, &request, 1, reply, &reply_size) != ERROR_OK)
++			return ERROR_FAIL;
++		if (reply_size >= 13 && (buf_get_u32(reply + 9, 0, 32) & (1U << 19)))
++			return riscv013_hpm_progbuf_memory(target, args);
++	}
++	return ERROR_NOT_IMPLEMENTED;
++}
++
++int riscv013_hpm_outer_memory(struct target *target, const struct riscv_mem_access_args args)
++{
++	RISCV_INFO(r);
++	if (hpm_probex_active() && hpm_probex_feature_enabled(HPM_PROBER_FEATURE_SBA) &&
++			target->dbgbase == 0 && args.count &&
++			(target->state == TARGET_HALTED || target->state == TARGET_RUNNING) &&
++			r->num_enabled_mem_access_methods &&
++			r->mem_access_methods[0] == RISCV_MEM_ACCESS_SYSBUS &&
++			args.mode == RISCV_MODE_M && args.increment == args.size &&
++			(args.size == 1 || args.size == 2 || args.size == 4 || args.size == 8) &&
++			args.address % args.size == 0 &&
++			(uint64_t)args.count * args.size - 1 <= UINT64_MAX - args.address &&
++			is_mem_access_ok(mem_should_skip_sysbus(target, args))) {
++		RISCV013_INFO(info);
++		if (get_field(info->sbcs, DM_SBCS_SBVERSION) == 1) {
++			uint8_t request = 0x01, reply[64];
++			unsigned int reply_size = sizeof(reply);
++			if (hpm_probex_exchange(1, &request, 1, reply, &reply_size) != ERROR_OK)
++				return ERROR_FAIL;
++			if (reply_size >= 13 && (buf_get_u32(reply + 9, 0, 32) & (1U << 30))) {
++				LOG_TARGET_DEBUG(target, "Using HPM Prober high-level SBA memory");
++				return riscv013_hpm_bulk_memory(target, args, HPM_PROBER_FEATURE_SBA);
++			}
++		}
++	}
++	return ERROR_NOT_IMPLEMENTED;
++}
++
++/* Offload only the explicitly selected method and only when firmware
++ * advertises the abstract-only commands. Never retry a failed transfer: an
++ * error may follow a side-effecting or partially completed operation. */
++int riscv013_hpm_abstract_outer_memory(struct target *target, const struct riscv_mem_access_args args)
++{
++	RISCV_INFO(r);
++	if (!hpm_probex_active() || !hpm_probex_feature_enabled(HPM_PROBER_FEATURE_ABSTRACT) ||
++			target->dbgbase != 0 || !args.count || target->state != TARGET_HALTED ||
++			!r->num_enabled_mem_access_methods ||
++			r->mem_access_methods[0] != RISCV_MEM_ACCESS_ABSTRACT ||
++			args.mode != RISCV_MODE_M || args.increment != args.size ||
++			(args.size != 1 && args.size != 2 && args.size != 4 && args.size != 8) ||
++			args.address % args.size != 0 ||
++			(uint64_t)args.count * args.size - 1 > UINT64_MAX - args.address ||
++			!is_mem_access_ok(mem_should_skip_abstract(target, args)))
++		return ERROR_NOT_IMPLEMENTED;
++	RISCV013_INFO(info);
++	const unsigned int xlen = riscv_xlen(target);
++	if (target->coreid < 0 || (xlen != 32 && xlen != 64) ||
++			args.size * 8 > xlen || info->datacount < 2 * (xlen / 32) ||
++			(xlen == 32 && args.address + (uint64_t)args.count * args.size - 1 > UINT32_MAX))
++		return ERROR_NOT_IMPLEMENTED;
++	uint8_t request = 0x01, reply[64];
++	unsigned int reply_size = sizeof(reply);
++	if (hpm_probex_exchange(1, &request, 1, reply, &reply_size) != ERROR_OK)
++		return ERROR_FAIL;
++	if (reply_size < 31 || !(buf_get_u32(reply + 27, 0, 32) & (1U << 8)))
++		return ERROR_NOT_IMPLEMENTED;
++	if (riscv013_hpm_select_hart(target) != ERROR_OK)
++		return ERROR_FAIL;
++	LOG_TARGET_DEBUG(target, "Using HPM Prober high-level abstract memory");
++	return riscv013_hpm_bulk_memory(target, args, HPM_PROBER_FEATURE_ABSTRACT);
++}
++
+ static int
+ riscv013_access_memory(struct target *target, const struct riscv_mem_access_args args)
+ {
+@@ -4687,6 +4893,7 @@ riscv013_access_memory(struct target *target, const struct riscv_mem_access_args
+ 	};
+ 
+ 	RISCV_INFO(r);
++
+ 	for (unsigned int i = 0; i < r->num_enabled_mem_access_methods; ++i) {
+ 		enum riscv_mem_access_method method = r->mem_access_methods[i];
+ 		switch (method) {
+diff --git a/src/target/riscv/riscv-013.h b/src/target/riscv/riscv-013.h
+index ca2d4aefc..0b75aa223 100644
+--- a/src/target/riscv/riscv-013.h
++++ b/src/target/riscv/riscv-013.h
+@@ -11,6 +11,9 @@
+  * to use these general-purpose version-specific methods to get a register's
+  * value will be in `riscv-013_reg.c`.
+  */
++int riscv013_hpm_outer_memory(struct target *target, const struct riscv_mem_access_args args);
++int riscv013_hpm_progbuf_outer_memory(struct target *target, const struct riscv_mem_access_args args);
++int riscv013_hpm_abstract_outer_memory(struct target *target, const struct riscv_mem_access_args args);
+ int riscv013_get_register(struct target *target,
+ 		riscv_reg_t *value, enum gdb_regno rid);
+ int riscv013_get_register_buf(struct target *target, uint8_t *value,
+diff --git a/src/target/riscv/riscv.c b/src/target/riscv/riscv.c
+index 3ddd75275..1c0207c90 100644
+--- a/src/target/riscv/riscv.c
++++ b/src/target/riscv/riscv.c
+@@ -16,11 +16,13 @@
+ #include "target/target_type.h"
+ #include <target/smp.h>
+ #include "jtag/jtag.h"
++#include <jtag/drivers/hpm_prober.h>
+ #include "target/register.h"
+ #include "target/breakpoints.h"
+ #include "helper/base64.h"
+ #include "helper/time_support.h"
+ #include "riscv.h"
++#include "riscv-013.h"
+ #include "riscv_reg.h"
+ #include "program.h"
+ #include "gdb_regs.h"
+@@ -422,6 +424,21 @@ static int dtmcs_scan_via_bscan(struct jtag_tap *tap, uint32_t out, uint32_t *in
+ /* TODO: rename "dtmcontrol"-> "dtmcs" */
+ int dtmcs_scan(struct jtag_tap *tap, uint32_t out, uint32_t *in_ptr)
+ {
++	if (hpm_probex_active()) {
++		uint8_t request = out ? 0x02 : 0x01;
++		uint8_t reply[64];
++		unsigned int reply_size = sizeof(reply);
++		if (out && out != DTM_DTMCS_DMIRESET)
++			return ERROR_NOT_IMPLEMENTED;
++		if (hpm_probex_exchange(1, &request, 1, reply, &reply_size) != ERROR_OK)
++			return ERROR_FAIL;
++		unsigned int offset = out ? 2 : 17;
++		if (reply_size < offset + 4)
++			return ERROR_FAIL;
++		if (in_ptr)
++			*in_ptr = buf_get_u32(reply + offset, 0, 32);
++		return ERROR_OK;
++	}
+ 	uint8_t value[4];
+ 
+ 	if (bscan_tunnel_ir_width != 0)
+@@ -2516,6 +2533,10 @@ static int riscv_examine(struct target *target)
+ 	}
+ 	LOG_TARGET_DEBUG(target, "dtmcontrol=0x%" PRIx32, dtmcontrol);
+ 	uint32_t dtm_version = get_field(dtmcontrol, DTMCONTROL_VERSION);
++	if (hpm_probex_active() && (dtm_version != 1 || bscan_tunnel_ir_width != 0)) {
++		LOG_TARGET_ERROR(target, "HPM Prober requires a direct RISC-V 0.13 or later DTM");
++		return ERROR_NOT_IMPLEMENTED;
++	}
+ 	LOG_TARGET_DEBUG(target, "version=0x%" PRIx32, dtm_version);
+ 
+ 	struct target_type *tt;
+@@ -3513,6 +3534,23 @@ static int riscv_write_phys_memory(struct target *target, target_addr_t phys_add
+ 	return r->access_memory(target, args);
+ }
+ 
++static int riscv_outer_memory(struct target *target, struct riscv_mem_access_args args)
++{
++	RISCV_INFO(r);
++	if (hpm_probex_active() && r->dtm_version == 1) {
++		int result = riscv013_hpm_progbuf_outer_memory(target, args);
++		if (result != ERROR_NOT_IMPLEMENTED)
++			return result;
++		result = riscv013_hpm_outer_memory(target, args);
++		if (result != ERROR_NOT_IMPLEMENTED)
++			return result;
++		result = riscv013_hpm_abstract_outer_memory(target, args);
++		if (result != ERROR_NOT_IMPLEMENTED)
++			return result;
++	}
++	return r->access_memory(target, args);
++}
++
+ static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args args)
+ {
+ 	assert(riscv_mem_access_is_valid(args));
+@@ -3524,12 +3562,10 @@ static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args a
+ 		return ERROR_OK;
+ 	}
+ 
+-	struct riscv_info *r = riscv_info(target);
+-
+ 	args.mode = RISCV_MODE_M;
+ 
+ 	if (riscv_virt2phys_mode_is_off(target))
+-		return r->access_memory(target, args);
++		return riscv_outer_memory(target, args);
+ 
+ 	enum riscv_priv_mode mode = RISCV_MODE_M;
+ 	if (riscv_effective_privilege_mode(target, &mode) != ERROR_OK)
+@@ -3544,7 +3580,7 @@ static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args a
+ 		}
+ 
+ 		args.mode = mode;
+-		return r->access_memory(target, args);
++		return riscv_outer_memory(target, args);
+ 	}
+ 
+ 	bool mmu_enabled = false;
+@@ -3553,7 +3589,7 @@ static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args a
+ 		return result;
+ 
+ 	if (!mmu_enabled)
+-		return r->access_memory(target, args);
++		return riscv_outer_memory(target, args);
+ 
+ 	result = check_virt_memory_access(target, args.address,
+ 			args.size, args.count, is_write);
+@@ -3585,7 +3621,7 @@ static int riscv_rw_memory(struct target *target, struct riscv_mem_access_args a
+ 		else
+ 			current_access.read_buffer += current_count * args.size;
+ 
+-		result = r->access_memory(target, current_access);
++		result = riscv_outer_memory(target, current_access);
+ 		if (result != ERROR_OK)
+ 			return result;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,505 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -153,6 +153,7 @@
+ 	JTAG_BOARD("colorlight-i5",   "",                     "cmsisdap",     SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("colorlight-i9",   "",                     "cmsisdap",     SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("colorlight-i9+",  "xc7a50tfgg484",        "",             SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	JTAG_BOARD("certus_n2_ct20", "LN2-CT-20", "probex", SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("avant_e70_evn", "LAV-AT-E70", "probex", SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("machxo5_25_evn", "LFMXO5-25", "probex", SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("crosslinknx_evn", "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+diff --git a/src/lattice.cpp b/src/lattice.cpp
+--- a/src/lattice.cpp
++++ b/src/lattice.cpp
+@@ -235,10 +235,10 @@
+ 		_fpga_family = ECP3_FAMILY;
+ 	} else if (family == "ECP5") {
+ 		_fpga_family = ECP5_FAMILY;
+-	} else if (family == "AvantE70") {
+-		_fpga_family = AVANT_E70_FAMILY;
++	} else if (family == "AvantE70" || family == "CertusN2") {
++		_fpga_family = KEYED_SYSCONFIG_FAMILY;
+ 		if (_jtag->getClkFreq() > 25000000)
+-			throw std::runtime_error("Avant-E70 JTAG supports up to 25 MHz");
++			throw std::runtime_error("Lattice sysCONFIG JTAG supports up to 25 MHz");
+ 	} else if (family == "MachXO5NX") {
+ 		_fpga_family = MACHXO5_FAMILY;
+ 		if (_jtag->getClkFreq() > 25000000)
+@@ -331,8 +331,8 @@
+ 
+ bool Lattice::program_mem()
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY) {
+-		printError("Avant-E70 CRAM uses a Radiant Fast Configuration SVF over ProbeX Raw JTAG");
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY) {
++		printError("Lattice sysCONFIG CRAM uses a Radiant Fast Configuration SVF over ProbeX Raw JTAG");
+ 		return false;
+ 	}
+ 	bool err;
+@@ -911,15 +911,15 @@
+ 
+ bool Lattice::prepare_flash_access()
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY) {
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY) {
+ 		if (_jtag->get_devices_list().size() != 1) {
+-			printError("Avant-E70 native SPI bridge requires a single TAP");
++			printError("Lattice sysCONFIG native SPI bridge requires a single TAP");
+ 			return false;
+ 		}
+ 		if (readStatusReg() & (UINT64_C(1) << 57)) { // STATUS1[25]: JTAG bridge lock.
+ 			_jtag->go_test_logic_reset();
+ 			_jtag->flush();
+-			printError("Avant-E70 JTAG to SPI bridge is locked");
++			printError("Lattice sysCONFIG JTAG to SPI bridge is locked");
+ 			return false;
+ 		}
+ 		// FPGA-TN-02299: Update-DR with this key connects the controller SPI port.
+@@ -957,7 +957,7 @@
+ 
+ bool Lattice::post_flash_access()
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY) {
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY) {
+ 		_jtag->go_test_logic_reset();
+ 		_jtag->flush();
+ 		return true;
+@@ -1015,7 +1015,7 @@
+ }
+ void Lattice::reset()
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY) {
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY) {
+ 		_jtag->shiftIR(REFRESH, 8, Jtag::RUN_TEST_IDLE);
+ 		_jtag->go_test_logic_reset();
+ 		_jtag->flush();
+@@ -1233,10 +1233,25 @@
+ 
+ bool Lattice::dumpFlash(uint32_t base_addr, uint32_t len)
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY &&
+-			(!len || base_addr >= avant_e70_flash_capacity || len > avant_e70_flash_capacity - base_addr)) {
+-		printError("Avant-E70 Flash read range exceeds 64 MiB");
+-		return false;
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY) {
++		if (_jtag->get_target_device_id() == 0x710a4043 &&
++				(!len || base_addr >= avant_e70_flash_capacity || len > avant_e70_flash_capacity - base_addr)) {
++			printError("Avant-E70 Flash read range exceeds 64 MiB");
++			return false;
++		}
++		if (!prepare_flash_access())
++			return false;
++		bool ok = false;
++		try {
++			SPIFlash flash(this, false, _spif_verbose);
++			const auto capacity = flash.capacity_bytes();
++			if (!len || base_addr >= capacity || len > capacity - base_addr)
++				throw std::runtime_error("Lattice sysCONFIG Flash read range exceeds detected capacity");
++			ok = flash.dump(_filename, base_addr, len, _spif_rd_burst);
++		} catch (const std::exception &error) {
++			printError(error.what());
++		}
++		return post_flash_access() && ok;
+ 	}
+ 	if (_fpga_family != MACHXO5_FAMILY)
+ 		return FlashInterface::dump(base_addr, len);
+@@ -1399,12 +1414,14 @@
+ 	return configured;
+ }
+ 
+-bool Lattice::program_avant_e70_flash(uint32_t offset, bool unprotect)
++bool Lattice::program_keyed_sysconfig_flash(uint32_t offset, bool unprotect)
+ {
++	const bool is_avant = _jtag->get_target_device_id() == 0x710a4043;
++	const uint32_t address_limit = is_avant ? avant_e70_flash_capacity : INT32_MAX;
+ 	std::vector<FlashDataSection> sections;
+ 	if (_file_extension == "mcs") {
+ 		if (offset != 0) {
+-			printError("Avant-E70 .mcs uses absolute Flash addresses");
++			printError("Lattice sysCONFIG .mcs uses absolute Flash addresses");
+ 			return false;
+ 		}
+ 		McsParser image(_filename, false, _verbose);
+@@ -1418,11 +1435,11 @@
+ 		sections.emplace_back(offset);
+ 		sections.back().append(image.getData(), image.getLength() / 8U);
+ 	} else {
+-		printError("Avant-E70 Flash requires an addressed .mcs or raw Flash .bin image");
++		printError("Lattice sysCONFIG Flash requires an addressed .mcs or raw Flash .bin image");
+ 		return false;
+ 	}
+ 	if (sections.empty()) {
+-		printError("Avant-E70 Flash image is empty");
++		printError("Lattice sysCONFIG Flash image is empty");
+ 		return false;
+ 	}
+ 	std::sort(sections.begin(), sections.end(), [](const auto &a, const auto &b) {
+@@ -1431,9 +1448,10 @@
+ 	uint32_t previous_end = 0;
+ 	for (const auto &section : sections) {
+ 		const uint32_t address = section.getStartAddr();
+-		if (!section.getLength() || address < previous_end || address >= avant_e70_flash_capacity ||
+-				section.getLength() > avant_e70_flash_capacity - address) {
+-			printError("Avant-E70 image overlaps or exceeds the 64 MiB boot Flash");
++		if (!section.getLength() || address < previous_end || address >= address_limit ||
++				section.getLength() > address_limit - address) {
++			printError(is_avant ? "Avant-E70 image overlaps or exceeds the 64 MiB boot Flash" :
++				"Certus-N2 Flash image sections overlap or exceed address space");
+ 			return false;
+ 		}
+ 		previous_end = section.getCurrentAddr();
+@@ -1444,8 +1462,10 @@
+ 	bool ok = true;
+ 	try {
+ 		SPIFlash flash(this, unprotect, _spif_verbose);
+-		if (flash.jedec_id() != 0xef4020 && flash.jedec_id() != 0xef7020)
++		if (is_avant && flash.jedec_id() != 0xef4020 && flash.jedec_id() != 0xef7020)
+ 			throw std::runtime_error("Avant-E70 expected a W25Q512JV boot Flash");
++		if (previous_end > flash.capacity_bytes())
++			throw std::runtime_error("Lattice sysCONFIG image exceeds detected Flash capacity");
+ 		constexpr uint32_t sector_size = 4096;
+ 		std::array<uint8_t, sector_size> edge;
+ 		for (const auto &section : sections) {
+@@ -1464,13 +1484,13 @@
+ 					length = sector_size;
+ 					consumed = std::min(left, sector_size - tail);
+ 					if (flash.read(base, edge.data(), sector_size) != 0)
+-						throw std::runtime_error("Avant-E70 could not read the adjacent Flash bytes");
++						throw std::runtime_error("Lattice sysCONFIG could not read the adjacent Flash bytes");
+ 					std::copy_n(data, consumed, edge.begin() + tail);
+ 					bytes = edge.data();
+ 				}
+ 				if (flash.erase_and_prog(base, bytes, length) != 0 ||
+ 						!flash.verify(base, bytes, length, _spif_rd_burst))
+-					throw std::runtime_error("Avant-E70 Flash program or verify failed");
++					throw std::runtime_error("Lattice sysCONFIG Flash program or verify failed");
+ 				address += consumed;
+ 				data += consumed;
+ 				left -= consumed;
+@@ -1485,8 +1505,8 @@
+ 
+ bool Lattice::program_flash(unsigned int offset, bool unprotect_flash)
+ {
+-	if (_fpga_family == AVANT_E70_FAMILY)
+-		return program_avant_e70_flash(offset, unprotect_flash);
++	if (_fpga_family == KEYED_SYSCONFIG_FAMILY)
++		return program_keyed_sysconfig_flash(offset, unprotect_flash);
+ 	if (_fpga_family == MACHXO5_FAMILY)
+ 		return program_machxo5_flash(offset, unprotect_flash);
+ 	/* read ID Code 0xE0 */
+@@ -1734,7 +1754,7 @@
+  * accordingly to _fpga_family
+  */
+ int Lattice::get_statusreg_size(){
+-	if (_fpga_family == NEXUS_FAMILY || _fpga_family == MACHXO5_FAMILY || _fpga_family == AVANT_E70_FAMILY) {
++	if (_fpga_family == NEXUS_FAMILY || _fpga_family == MACHXO5_FAMILY || _fpga_family == KEYED_SYSCONFIG_FAMILY) {
+ 		return 64;
+ 	} else{
+ 		return 32;
+diff --git a/src/lattice.hpp b/src/lattice.hpp
+--- a/src/lattice.hpp
++++ b/src/lattice.hpp
+@@ -74,7 +74,7 @@
+ 			ECP3_FAMILY,
+ 			MACHXO3LF_FAMILY,
+ 			MACHXO5_FAMILY,
+-			AVANT_E70_FAMILY,
++			KEYED_SYSCONFIG_FAMILY,
+ 			UNKNOWN_FAMILY = 999
+ 		};
+ 
+@@ -95,7 +95,7 @@
+ 		bool verifyFlashPages(const std::vector<std::string> &data, uint8_t command);
+ 		bool program_extFlash(unsigned int offset, bool unprotect_flash);
+ 		bool program_machxo5_flash(uint32_t offset, bool unprotect);
+-		bool program_avant_e70_flash(uint32_t offset, bool unprotect);
++		bool program_keyed_sysconfig_flash(uint32_t offset, bool unprotect);
+ 		bool open_machxo5_flash();
+ 		void close_machxo5_flash();
+ 		void read_machxo5_flash(uint32_t address, uint8_t *data, uint32_t length);
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -244,8 +244,9 @@
+ 		 */
+ 		if (args.freq == 0)
+ 			args.freq = board->default_freq;
+-		if (args.board == "avant_e70_evn" && args.freq > 25000000U) {
+-			printError("Avant-E70 JTAG supports up to 25 MHz");
++		if (!args.spi && (args.board == "avant_e70_evn" || args.board == "certus_n2_ct20") &&
++				args.freq > 25000000U) {
++			printError("Lattice sysCONFIG JTAG supports up to 25 MHz");
+ 			return EXIT_FAILURE;
+ 		}
+ 		if (args.board == "machxo5_25_evn" && args.freq > 25000000U) {
+@@ -850,6 +851,27 @@
+ 			}
+ 		}
+ #endif
++		if ((args.board == "avant_e70_evn" || args.board == "certus_n2_ct20") &&
++				args.prg_type == Device::WR_SRAM) {
++			try {
++				const auto type = args.file_type.empty() ?
++					args.bit_file.substr(args.bit_file.find_last_of('.') + 1) : args.file_type;
++				if (type != "bin" || args.pin_config || args.detect || args.detect_flash ||
++						args.enable_quad || args.disable_quad)
++					throw std::runtime_error("ProbeX: Lattice Target SPI requires a raw configuration .bin image");
++				RawParser bit(args.bit_file, false);
++				if (bit.parse() != EXIT_SUCCESS || bit.getLength() <= 0)
++					throw std::runtime_error("ProbeX: invalid or empty Lattice configuration image");
++				const uint32_t idcode = args.board == "certus_n2_ct20" ? 0x210a2043 : 0x710a4043;
++				ProbeXSpi spi(args.freq, args.verbose, cable, args.usb_serial_num, ProbeXSpi::Use::LatticeTarget);
++				spi.configureLatticeTarget(idcode, bit.getData(), bit.getLength() / 8U);
++				printSuccess("Lattice Target SPI configuration complete (DONE high)");
++				return EXIT_SUCCESS;
++			} catch (const std::exception &error) {
++				printError(error.what());
++				return EXIT_FAILURE;
++			}
++		}
+ 		if (args.board == "slg47910") {
+ 			try {
+ 				const auto type = args.file_type.empty() ?
+diff --git a/src/part.hpp b/src/part.hpp
+--- a/src/part.hpp
++++ b/src/part.hpp
+@@ -468,6 +468,7 @@
+ 	{0x310F1043, {"lattice", "CertusNX", "LFD2NX-40", 8}},
+ 
+ 	/* Lattice MachXO5-NX */
++	{0x210A2043, {"lattice", "CertusN2", "LN2-CT-20", 8}},
+ 	{0x710A4043, {"lattice", "AvantE70", "LAV-AT-E70", 8}},
+ 	{0x010F7043, {"lattice", "MachXO5NX", "LFMXO5-25", 8}},
+ 
+diff --git a/src/probexSpi.cpp b/src/probexSpi.cpp
+--- a/src/probexSpi.cpp
++++ b/src/probexSpi.cpp
+@@ -2,6 +2,7 @@
+ #include "probexSpi.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cerrno>
+ #include <chrono>
+ #include <cstring>
+@@ -256,6 +257,84 @@
+ 	throw std::runtime_error("ProbeX: SLG47910 CONFIG stayed low after download");
+ }
+ 
++void ProbeXSpi::configureLatticeTarget(uint32_t idcode, const uint8_t *data, uint32_t length)
++{
++	using namespace std::chrono_literals;
++	const auto set_selected = [&](bool selected) {
++		command(spi, {shift_bytes, selected ? begin : end, 0, 0, 0}, 2);
++	};
++	const auto write_command = [&](const std::array<uint8_t, 4> &bytes, bool selected = false) {
++		transfer(nullptr, bytes.data(), nullptr, bytes.size(), selected);
++	};
++	const auto read_word = [&](const std::array<uint8_t, 4> &bytes) {
++		set_selected(true);
++		write_command(bytes, true);
++		// The target returns at least one FF, a zero start byte, then four MSB-first bytes.
++		const auto deadline = std::chrono::steady_clock::now() + 100ms;
++		bool padding_seen = false;
++		bool data_started = false;
++		unsigned received = 0;
++		uint32_t word = 0;
++		std::array<uint8_t, 16> sample{};
++		do {
++			transfer(nullptr, nullptr, sample.data(), sample.size(), true);
++			for (uint8_t value : sample) {
++				if (data_started) {
++					word = (word << 8) | value;
++					if (++received == 4) {
++						set_selected(false);
++						return word;
++					}
++				} else if (value == 0xff) {
++					padding_seen = true;
++				} else if (value == 0 && padding_seen) {
++					data_started = true;
++				} else {
++					set_selected(false);
++					throw std::runtime_error("ProbeX: Lattice Target SPI reply has an invalid start byte");
++				}
++			}
++		} while (std::chrono::steady_clock::now() < deadline);
++		set_selected(false);
++		throw std::runtime_error("ProbeX: Lattice Target SPI reply timeout");
++	};
++
++	// CFGMODE is strapped low on the fixture. PROGRAMN and DONE use config GPIO.
++	command(spi, {config_io, 0}, 3);
++	std::this_thread::sleep_for(100us);
++	if (command(spi, {config_io}, 3)[2] != 0)
++		throw std::runtime_error("ProbeX: Lattice DONE stayed high during PROGRAMN reset");
++	command(spi, {config_io, 1}, 3);
++	std::this_thread::sleep_for(50ms);
++	if (read_word({0x01, 0x01, 0, 0}) != idcode)
++		throw std::runtime_error("ProbeX: Lattice Target SPI IDCODE mismatch");
++
++	write_command({0x80, 0, 0x0c, 1}); // PROG_ENABLE, CRAM and INIT only.
++	set_selected(true);
++	write_command({0x05, 0, 0, 0}, true);
++	transfer(nullptr, data, nullptr, length, true);
++	set_selected(false);
++
++	const auto deadline = std::chrono::steady_clock::now() + 1s;
++	while (read_word({0x7b, 0, 0, 0}) & 0x0e) {
++		if (std::chrono::steady_clock::now() >= deadline)
++			throw std::runtime_error("ProbeX: Lattice Target SPI did not return to command mode");
++		std::this_thread::sleep_for(1ms);
++	}
++	// Internal DONE and INITN high, configuration errors and BUSY clear.
++	const uint32_t status = read_word({0x01, 0x07, 0, 0});
++	if ((status & 0xffe01c8e) != 0x480)
++		throw std::runtime_error("ProbeX: Lattice Target SPI configuration status failed: " + std::to_string(status));
++	write_command({0x80, 0, 0x0e, 0});
++	const auto wakeup_deadline = std::chrono::steady_clock::now() + 1s;
++	do {
++		if (command(spi, {config_io}, 3)[2] == 1)
++			return;
++		std::this_thread::sleep_for(1ms);
++	} while (std::chrono::steady_clock::now() < wakeup_deadline);
++	throw std::runtime_error("ProbeX: Lattice DONE stayed low after PROG_DISABLE");
++}
++
+ int ProbeXSpi::spi_put(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len)
+ {
+ 	transfer(&cmd, tx, rx, len);
+diff --git a/src/probexSpi.hpp b/src/probexSpi.hpp
+--- a/src/probexSpi.hpp
++++ b/src/probexSpi.hpp
+@@ -7,7 +7,7 @@
+ 
+ class ProbeXSpi : public FlashInterface, private ProbeXUsb {
+  public:
+-	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixTi60, Slg47910 };
++	enum class Use { Nor, Ice40, GateMate, EfinixT8, EfinixTi60, Slg47910, LatticeTarget };
+ 
+ 	ProbeXSpi(uint32_t hz, int8_t verbose, const cable_t &cable, const std::string &serial,
+ 		  Use use = Use::Nor);
+@@ -21,6 +21,7 @@
+ 	void configureGateMate(const uint8_t *data, uint32_t length);
+ 	void configureEfinix(const uint8_t *data, uint32_t length);
+ 	void configureSlg47910(const uint8_t *data, uint32_t length);
++	void configureLatticeTarget(uint32_t idcode, const uint8_t *data, uint32_t length);
+ 
+  private:
+ 	void transfer(const uint8_t *command_byte, const uint8_t *tx, uint8_t *rx, uint32_t len,
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -86,6 +86,7 @@
+ #define FLASH_ULBPR 0x98
+ 
+ constexpr uint32_t at25ff041a_jedec = 0x1f4408;
++constexpr uint32_t mx25um51245g_jedec = 0xc2803a;
+ 
+ static bool is_w25q512jv(uint32_t jedec)
+ {
+@@ -100,7 +101,7 @@
+ 	reset();
+ 	power_up();
+ 	read_id();
+-	_use_4b_opcodes = is_w25q512jv(_jedec_id >> 8);
++	_use_4b_opcodes = is_w25q512jv(jedec_id()) || jedec_id() == mx25um51245g_jedec;
+ 
+ 	/* A Micron flash larger than 16MB leaves reset in the address mode set
+ 	 * by its nonvolatile configuration register, and Intel Active Serial
+@@ -125,7 +126,7 @@
+ 	if (!skip_bp_check && (_jedec_id >> 8) == at25ff041a_jedec &&
+ 	    !at25ff041a_unprotected(read_status_reg()))
+ 		return -1;
+-	if (is_w25q512jv(_jedec_id >> 8) && !w25q512jv_uses_bp_protection())
++	if (!supports_block_protection())
+ 		return -1;
+ 	if (!skip_bp_check) {
+ 		if (verbose)
+@@ -414,8 +415,18 @@
+ 	return true;
+ }
+ 
+-bool SPIFlash::w25q512jv_uses_bp_protection()
++bool SPIFlash::supports_block_protection()
+ {
++	if (jedec_id() == mx25um51245g_jedec) {
++		uint8_t security = 0;
++		if (_spi->spi_put(0x2b, nullptr, &security, 1) != 0 || (security & 0x80)) {
++			printError("MX25UM51245G: cannot erase or program with WPSEL set or unreadable");
++			return false;
++		}
++		return true;
++	}
++	if (!is_w25q512jv(jedec_id()))
++		return true;
+ 	uint8_t sr2 = 0, sr3 = 0;
+ 	if (_spi->spi_put(FLASH_RDCR, nullptr, &sr2, 1) != 0 ||
+ 			_spi->spi_put(0x15, nullptr, &sr3, 1) != 0 ||
+@@ -462,7 +473,7 @@
+ 		// if device has block protect
+ 		if ((_jedec_id >> 8) == at25ff041a_jedec)
+ 			return at25ff041a_unprotected(_status);
+-		if (is_w25q512jv(_jedec_id >> 8) && !w25q512jv_uses_bp_protection())
++		if (!supports_block_protection())
+ 			return false;
+ 		if (_flash_model->bp_len != 0) {
+ 			/* compute protected area */
+@@ -1216,8 +1227,8 @@
+ 	uint16_t nr_sectors = (1 << (tmp-1));
+ 	printf("nr_sectors : %d\n", nr_sectors);
+ 	uint32_t len = nr_sectors * 0x10000;
+-	if (is_w25q512jv(_jedec_id >> 8))
+-		len = std::min(len, _flash_model->nr_sector * 0x10000U);
++	if (is_w25q512jv(jedec_id()) || jedec_id() == mx25um51245g_jedec)
++		len = std::min(len, capacity_bytes());
+ 	if (tb == 1) {
+ 		protect_area["start"] = 0;
+ 		protect_area["end"] = len - 1;
+diff --git a/src/spiFlash.hpp b/src/spiFlash.hpp
+--- a/src/spiFlash.hpp
++++ b/src/spiFlash.hpp
+@@ -42,6 +42,7 @@
+ 	public:
+ 		SPIFlash(FlashInterface *spi, bool unprotect, int8_t verbose);
+ 		uint32_t jedec_id() const { return _jedec_id >> 8; }
++		uint32_t capacity_bytes() const { return _flash_model ? _flash_model->nr_sector * 65536U : 0; }
+ 		/* power */
+ 		virtual void power_up();
+ 		virtual void power_down();
+@@ -159,7 +160,7 @@
+ 	private:
+ 		bool prepare_flash(const int base_addr, const int len);
+ 		bool at25ff041a_unprotected(uint8_t sr1);
+-		bool w25q512jv_uses_bp_protection();
++		bool supports_block_protection();
+ 
+ 	public:
+ 		/*!
+diff --git a/src/spiFlashdb.hpp b/src/spiFlashdb.hpp
+--- a/src/spiFlashdb.hpp
++++ b/src/spiFlashdb.hpp
+@@ -667,6 +667,22 @@
+ 		.quad_mask = (1 << 6),
+ 		.global_lock = false,
+ 	}},
++	{0xc2803a, {
++		.manufacturer = "Macronix",
++		.model = "MX25UM51245G",
++		.nr_sector = 1024,
++		.sector_erase = true,
++		.subsector_erase = true,
++		.has_extended = false,
++		.tb_otp = false,
++		.tb_offset = (1 << 3),
++		.tb_register = CONFR,
++		.bp_len = 4,
++		.bp_offset = {(1 << 2), (1 << 3), (1 << 4), (1 << 5)},
++		.quad_register = NONER,
++		.quad_mask = 0,
++		.global_lock = false,
++	}},
+ 	{0xc84015, {
+ 		/* https://www.gigadevice.com/product/flash/spi-nor-flash/gd25q16c */
+ 		.manufacturer = "GigaDevice",

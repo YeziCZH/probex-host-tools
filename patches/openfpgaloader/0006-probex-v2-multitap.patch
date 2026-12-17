@@ -1,0 +1,52 @@
+diff --git a/src/jtag.cpp b/src/jtag.cpp
+index be0c192..dbdf86e 100644
+--- a/src/jtag.cpp
++++ b/src/jtag.cpp
+@@ -371,7 +371,7 @@ bool Jtag::insert_first(uint32_t device_id, uint16_t irlength)
+ 
+ int Jtag::device_select(unsigned index)
+ {
+-	if (index > _devices_list.size())
++	if (index >= _devices_list.size())
+ 		return -1;
+ 	device_index = index;
+ 	/* get number of devices, in the JTAG chain,
+diff --git a/src/main.cpp b/src/main.cpp
+index 74b1b15..5d0ee84 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -496,7 +496,7 @@ int main(int argc, char **argv)
+ 			}
+ 		} else {
+ 			index = args.index_chain;
+-			if (index > found) {
++			if (index >= found) {
+ 				printError("wrong index for device in JTAG chain");
+ 				delete(jtag);
+ 				return EXIT_FAILURE;
+diff --git a/src/probexJtag.cpp b/src/probexJtag.cpp
+index c9e76d8..33c101a 100644
+--- a/src/probexJtag.cpp
++++ b/src/probexJtag.cpp
+@@ -30,7 +30,7 @@ ProbeXJtag::ProbeXJtag(uint32_t hz, int8_t verbose, const cable_t &cable, const
+ 	const auto hello = command(control, {1, 2, 2, 0, 0xf4, 0x1f}, 15);
+ 	if (hello[2] != 2)
+ 		throw std::runtime_error("ProbeX: USB protocol V2 required");
+-	const auto info = command(raw_jtag, {1, 1}, 42);
++	const auto info = command(raw_jtag, {1}, 42);
+ 	const unsigned limit = std::min(max_payload, load16(&hello[5]));
+ 	if (limit < 8 || !(load32(&info[6]) & 1))
+ 		throw std::runtime_error("ProbeX: packed Raw JTAG unavailable");
+@@ -79,9 +79,9 @@ int ProbeXJtag::setClkFreq(uint32_t hz)
+ 		throw std::runtime_error("ProbeX: reconnect with a lower --freq to avoid resetting the live TAP");
+ 	if (_scanned || rate == _clkHZ)
+ 		return _clkHZ;
+-	const auto reply = command(control, {0x21, 1, uint8_t(rate), uint8_t(rate >> 8),
+-					     uint8_t(rate >> 16), uint8_t(rate >> 24)}, 11);
+-	if (reply[2] != 1 || load32(&reply[7]) != rate)
++	const auto reply = command(control, {0x21, 1, 0, 0, 0, uint8_t(rate), uint8_t(rate >> 8),
++					     uint8_t(rate >> 16), uint8_t(rate >> 24)}, 14);
++	if (reply[2] != 1 || load32(&reply[10]) != rate)
+ 		throw std::runtime_error("ProbeX: unexpected JTAG clock response");
+ 	return _clkHZ = rate;
+ }

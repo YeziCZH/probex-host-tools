@@ -1,0 +1,24 @@
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -319,7 +319,7 @@
+  * on four-wire JTAG when present; Lite can batch DR41 using raw 0x02. */
+ static bool hpm_use_packed_dr41(void)
+ {
+-	return transport_type == 2 || (usb_pipeline_enabled && !dr41_batch_supported);
++	return transport_type == 2 || !dr41_batch_supported;
+ }
+ 
+ static bool hpm_dr41_enabled(void)
+diff --git a/src/target/riscv/riscv-013.c b/src/target/riscv/riscv-013.c
+--- a/src/target/riscv/riscv-013.c
++++ b/src/target/riscv/riscv-013.c
+@@ -3676,7 +3676,7 @@
+ 		}
+ 	}
+ 	unsigned int batch_limit = 1;
+-	if (batch_reads && increment == size) {
++	if (batch_reads && increment == size && count > 1) {
+ 		batch_limit = 32;
+ 		if (size == 4 && bscan_tunnel_ir_width == 0 &&
+ 				riscv_get_dmi_address_bits(target) == 7 &&

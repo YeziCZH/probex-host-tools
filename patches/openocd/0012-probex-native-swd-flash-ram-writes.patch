@@ -1,0 +1,157 @@
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -49,6 +49,8 @@
+ static uint8_t arm_bypass_ir;
+ static uint32_t arm_select;
+ static bool arm_select_valid;
++static uint64_t arm_bulk_ram_start, arm_bulk_ram_end;
++static bool arm_bulk_checked, arm_bulk_supported;
+ 
+ static bool hpm_uses_wch(void)
+ {
+@@ -107,6 +109,8 @@
+ 		return ERROR_FAIL;
+ 	}
+ 	if (frame[5] != 0) {
++		if (tunnel == 0 && payload[0] == 0x2b && frame[5] == 1)
++			return ERROR_NOT_IMPLEMENTED;
+ 		if (tunnel == 0 && payload[0] == 0x29 && frame[5] == 4)
+ 			return ERROR_WAIT;
+ 		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x",
+@@ -1078,6 +1082,64 @@
+ 	return ret;
+ }
+ 
++/* Firmware keeps CSW protection bits, handles TAR boundaries and checks
++ * posted-write completion. An I/O failure can leave RAM partially written. */
++static int hpm_arm_write_ram_words(struct adiv5_ap *ap, target_addr_t address,
++		const uint8_t *data, size_t bytes)
++{
++	if (!transport_is_dapdirect_swd() || is_adiv6(ap->dap) || ap->ap_num > 255 ||
++			configured_hz > 30000000 || !arm_bulk_ram_end ||
++			address < arm_bulk_ram_start || address >= arm_bulk_ram_end ||
++			bytes > arm_bulk_ram_end - address || max_payload < 16)
++		return ERROR_NOT_IMPLEMENTED;
++
++	if (!arm_bulk_checked) {
++		const uint8_t request[] = {0x2b, 0};
++		uint8_t reply[7];
++		unsigned int n = sizeof(reply);
++		int ret = hpm_prober_exchange(0, request, sizeof(request), reply, &n);
++		if (ret != ERROR_OK && ret != ERROR_NOT_IMPLEMENTED)
++			return ret;
++		arm_bulk_supported = ret == ERROR_OK && n == sizeof(reply) && reply[2] == 1;
++		arm_bulk_checked = true;
++	}
++	if (!arm_bulk_supported)
++		return ERROR_NOT_IMPLEMENTED;
++
++	/* The firmware handles SWD WAITs and checks sticky status itself. */
++	uint32_t ctrl_stat = ap->dap->dp_ctrl_stat;
++	int ret = hpm_arm_dp_write(ap->dap, DP_CTRL_STAT, ctrl_stat & ~CORUNDETECT);
++	if (ret != ERROR_OK)
++		return ERROR_FAIL;
++	ret = hpm_arm_ap_write(ap, ADIV5_MEM_AP_REG_CSW,
++			ap->csw_default | CSW_32BIT | CSW_ADDRINC_SINGLE);
++	const size_t chunk_size = MIN(8172U, (max_payload - 12U) & ~3U);
++	uint8_t req[HPM_MAX_PAYLOAD], reply[2];
++	req[0] = 0x2a;
++	buf_set_u32(req + 1, 0, 32, configured_hz);
++	req[5] = ap->ap_num;
++	while (ret == ERROR_OK && bytes) {
++		size_t count = MIN(bytes, chunk_size);
++		buf_set_u32(req + 6, 0, 32, address);
++		buf_set_u32(req + 10, 0, 16, count / 4);
++		memcpy(req + 12, data, count);
++		unsigned int n = sizeof(reply);
++		ret = hpm_prober_exchange(0, req, count + 12, reply, &n);
++		if (ret != ERROR_OK || n != sizeof(reply)) {
++			ret = ERROR_FAIL;
++			break;
++		}
++		address += count;
++		data += count;
++		bytes -= count;
++	}
++	// Firmware touched DP SELECT, CSW and TAR. Force fresh setup on the next access.
++	dap_invalidate_cache(ap->dap);
++	arm_select_valid = false;
++	int restore = hpm_arm_dp_write(ap->dap, DP_CTRL_STAT, ctrl_stat);
++	return ret == ERROR_OK && restore == ERROR_OK ? ERROR_OK : ERROR_FAIL;
++}
++
+ static int hpm_arm_abort(struct adiv5_dap *dap, uint8_t *ack)
+ {
+ 	int ret = hpm_arm_dp_write(dap, DP_ABORT, 1);
+@@ -1138,6 +1200,7 @@
+ 	.queue_dp_write = hpm_arm_dp_write,
+ 	.queue_ap_read = hpm_arm_ap_read,
+ 	.queue_ap_write = hpm_arm_ap_write,
++	.write_ram_words = hpm_arm_write_ram_words,
+ 	.queue_ap_abort = hpm_arm_abort,
+ 	.run = hpm_arm_sync,
+ 	.sync = hpm_arm_sync,
+@@ -1243,6 +1306,8 @@
+ 	static const uint16_t vids[] = { 0x34b7, 0x34b7, 0 };
+ 	static const uint16_t pids[] = { 0x8003, 0xe001, 0 };
+ 	failure = 0;
++	arm_bulk_checked = false;
++	arm_bulk_supported = false;
+ 	configured = false;
+ 	configured_hz = 0;
+ 	memset(capabilities_known, 0, sizeof(capabilities_known));
+@@ -1456,7 +1521,24 @@
+ 	return ERROR_OK;
+ }
+ 
++COMMAND_HANDLER(hpm_arm_bulk_ram_command)
++{
++	if (CMD_ARGC != 2)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	uint64_t start, bytes;
++	COMMAND_PARSE_NUMBER(u64, CMD_ARGV[0], start);
++	COMMAND_PARSE_NUMBER(u64, CMD_ARGV[1], bytes);
++	if ((start | bytes) & 3 || start > UINT32_MAX || !bytes ||
++			bytes > (UINT64_C(1) << 32) - start)
++		return ERROR_COMMAND_ARGUMENT_INVALID;
++	arm_bulk_ram_start = start;
++	arm_bulk_ram_end = start + bytes;
++	return ERROR_OK;
++}
++
+ static const struct command_registration hpm_subcommands[] = {
++	{ .name = "arm_bulk_ram", .handler = hpm_arm_bulk_ram_command, .mode = COMMAND_CONFIG,
++	  .help = "Enable native SWD writes in an explicitly configured RAM range.", .usage = "start bytes" },
+ 	{ .name = "dr41_batch", .handler = hpm_dr41_batch_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Batch matching raw JTAG or cJTAG DR41 scans when supported", .usage = "on|off" },
+ 	{ .name = "sequence_queue", .handler = hpm_sequence_queue_command, .mode = COMMAND_ANY,
+--- a/src/target/arm_adi_v5.c
++++ b/src/target/arm_adi_v5.c
+@@ -486,6 +486,13 @@
+ 	size_t nbytes = size * count;
+ 	int retval = ERROR_OK;
+ 
++	if (addrinc && size == 4 && !(address & 3) && nbytes >= 256 &&
++			!dap->ti_be_32_quirks && !dap->nu_npcx_quirks && dap->ops->write_ram_words) {
++		int native = dap->ops->write_ram_words(ap, address, buffer, nbytes);
++		if (native != ERROR_NOT_IMPLEMENTED)
++			return native;
++	}
++
+ 	/* TI BE-32 Quirks mode:
+ 	 * Writes on big-endian TMS570 behave very strangely. Observed behavior:
+ 	 *   size   write address   bytes written in order
+--- a/src/target/arm_adi_v5.h
++++ b/src/target/arm_adi_v5.h
+@@ -467,6 +467,11 @@
+ 	int (*queue_ap_write)(struct adiv5_ap *ap, unsigned int reg,
+ 			uint32_t data);
+ 
++	/** Optional native, incrementing MEM-AP write within a configured RAM range.
++	 * ERROR_NOT_IMPLEMENTED permits fallback only before any data was sent. */
++	int (*write_ram_words)(struct adiv5_ap *ap, target_addr_t address,
++			const uint8_t *data, size_t bytes);
++
+ 	/** AP operation abort. */
+ 	int (*queue_ap_abort)(struct adiv5_dap *dap, uint8_t *ack);
+ 

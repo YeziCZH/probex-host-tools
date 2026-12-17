@@ -1,0 +1,26 @@
+diff --git a/src/spiFlash.cpp b/src/spiFlash.cpp
+--- a/src/spiFlash.cpp
++++ b/src/spiFlash.cpp
+@@ -156,7 +156,9 @@
+ 	reset();
+ 	power_up();
+ 	read_id();
+-	_use_4b_opcodes = is_w25q512jv(jedec_id()) || is_macronix_dedicated_4b(jedec_id());
++	// IS25WP256D dedicated commands work in either global address mode.
++	_use_4b_opcodes = jedec_id() == 0x9d7019 || is_w25q512jv(jedec_id()) ||
++		is_macronix_dedicated_4b(jedec_id());
+ 
+ 	/* A Micron flash larger than 16MB leaves reset in the address mode set
+ 	 * by its nonvolatile configuration register, and Intel Active Serial
+diff --git a/src/xilinx.cpp b/src/xilinx.cpp
+--- a/src/xilinx.cpp
++++ b/src/xilinx.cpp
+@@ -987,7 +987,7 @@
+ 		if (!FlashInterface::write(offset, data, length, unprotect_flash,
+ 				_fpga_family == ARTIX_FAMILY || _fpga_family == SPARTAN3_FAMILY ||
+ 				_fpga_family == SPARTAN6_FAMILY || _fpga_family == KINTEXUS_FAMILY ||
+-				_fpga_family == VIRTEXUSP_FAMILY))
++				_fpga_family == VIRTEXUSP_FAMILY || _fpga_family == ARTIXUSP_FAMILY))
+ 			throw std::runtime_error("SPI flash write failed");
+ 	}
+ }

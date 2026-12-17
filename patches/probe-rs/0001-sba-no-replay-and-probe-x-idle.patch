@@ -1,0 +1,354 @@
+diff --git a/probe-rs/src/architecture/riscv/communication_interface.rs b/probe-rs/src/architecture/riscv/communication_interface.rs
+--- a/probe-rs/src/architecture/riscv/communication_interface.rs
++++ b/probe-rs/src/architecture/riscv/communication_interface.rs
+@@ -71,6 +71,9 @@
+     /// An error during system bus access occurred.
+     #[error("Error using system bus")]
+     SystemBusAccess,
++    /// An SBA write stopped after data may already have reached the target.
++    #[error("System bus write may have partially completed: {0}")]
++    SystemBusWriteIncomplete(#[source] Box<RiscvError>),
+     /// The given trigger type is not available for the address breakpoint.
+     #[error("Unexpected trigger type {0} for address breakpoint.")]
+     UnexpectedTriggerType(u32),
+@@ -2648,48 +2651,46 @@
+         }
+ 
+         let start = Instant::now();
+-        loop {
+-            let mut sbcs = Sbcs(0);
+-            // Reset busy error flag;
+-            sbcs.set_sbbusyerror(true);
+-            // Set correct access width
+-            sbcs.set_sbaccess(V::WIDTH as u32);
+-            sbcs.set_sbautoincrement(true);
+-
+-            self.schedule_write_dm_register(sbcs)?;
++        let status = self.read_dm_register::<Sbcs>()?;
++        self.wait_for_sysbus_idle(status, start)?;
+ 
+-            if self.state.xlen_64 {
+-                self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
+-            }
+-            self.schedule_write_dm_register(Sbaddress0(address as u32))?;
+-            for value in data {
+-                self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
+-            }
++        let mut sbcs = Sbcs(0);
++        sbcs.set_sbbusyerror(true);
++        sbcs.set_sbaccess(V::WIDTH as u32);
++        sbcs.set_sbautoincrement(true);
++        self.schedule_write_dm_register(sbcs)?;
++        if self.state.xlen_64 {
++            self.schedule_write_dm_register(Sbaddress1((address >> 32) as u32))?;
++        }
++        self.schedule_write_dm_register(Sbaddress0(address as u32))?;
++        for value in data {
++            self.schedule_write_large_dtm_register::<V, Sbdata>(*value)?;
++        }
+ 
+-            // Check that the write was successful
+-            let sbcs = self.read_dm_register::<Sbcs>()?;
+-            if sbcs.sberror() != 0 {
+-                break Err(RiscvError::SystemBusAccess);
++        let mut finish = || -> Result<(), RiscvError> {
++            // Once SBDATA0 advances the bus address, a retry can write to the next word.
++            self.dtm.execute_no_replay()?;
++            let status = self.read_dm_register::<Sbcs>()?;
++            let status = self.wait_for_sysbus_idle(status, Instant::now())?;
++            if status.sberror() != 0 || status.sbbusyerror() {
++                return Err(RiscvError::SystemBusAccess);
+             }
+-            if !sbcs.sbbusyerror() {
+-                break Ok(());
+-            }
+-            tracing::debug!("System bus was busy while writing, repeating write");
+-            self.wait_for_sysbus_idle(sbcs, start)?;
+-        }
++            Ok(())
++        };
++        finish().map_err(|error| RiscvError::SystemBusWriteIncomplete(Box::new(error)))
+     }
+ 
+     /// Wait until `sbbusy` is clear, so that a system bus access can start again.
+     ///
+     /// Fails if the access that started at `start` takes longer than `RISCV_TIMEOUT`.
+-    fn wait_for_sysbus_idle(&mut self, mut sbcs: Sbcs, start: Instant) -> Result<(), RiscvError> {
++    fn wait_for_sysbus_idle(&mut self, mut sbcs: Sbcs, start: Instant) -> Result<Sbcs, RiscvError> {
+         loop {
+             if start.elapsed() > RISCV_TIMEOUT {
+                 tracing::warn!("System bus access timed out, sbcs: {:?}", sbcs);
+                 return Err(RiscvError::Timeout);
+             }
+             if !sbcs.sbbusy() {
+-                return Ok(());
++                return Ok(sbcs);
+             }
+             std::thread::sleep(Duration::from_millis(1));
+             sbcs = self.read_dm_register::<Sbcs>()?;
+diff --git a/probe-rs/src/architecture/riscv/dtm/mod.rs b/probe-rs/src/architecture/riscv/dtm/mod.rs
+--- a/probe-rs/src/architecture/riscv/dtm/mod.rs
++++ b/probe-rs/src/architecture/riscv/dtm/mod.rs
+@@ -36,6 +36,12 @@
+     /// Execute scheduled dmi accesses
+     fn execute(&mut self) -> Result<(), RiscvError>;
+ 
++    /// Execute a side-effecting batch once. Transports that retry DMI
++    /// operations in `execute` must override this barrier.
++    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
++        self.execute()
++    }
++
+     /// Schedule a write to an address on the `dmi` bus.
+     ///
+     /// Returns None if the underlying transport protocol does
+diff --git a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+--- a/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/jtag_dtm.rs
+@@ -43,6 +43,7 @@
+ /// from a JTAG transport.
+ pub struct JtagDtmBuilder<'f> {
+     chain: JtagChain<'f>,
++    idle_floor: u8,
+ }
+ 
+ impl<'f> JtagDtmBuilder<'f> {
+@@ -50,8 +51,13 @@
+     pub fn new(probe: &'f mut dyn crate::probe::JtagChainAccess) -> Self {
+         Self {
+             chain: JtagChain::new(probe),
++            idle_floor: 0,
+         }
+     }
++    pub(crate) fn with_idle_floor(mut self, idle_floor: u8) -> Self {
++        self.idle_floor = idle_floor;
++        self
++    }
+ }
+ 
+ impl<'probe> RiscvInterfaceBuilder<'probe> for JtagDtmBuilder<'probe> {
+@@ -68,8 +74,10 @@
+     {
+         let dtm_state = state.dtm_state.downcast_mut::<DtmState>().unwrap();
+ 
++        let mut dtm = JtagDtm::new(self.chain, dtm_state);
++        dtm.idle_floor = self.idle_floor;
+         Ok(RiscvCommunicationInterface::new(
+-            Box::new(JtagDtm::new(self.chain, dtm_state)),
++            Box::new(dtm),
+             &mut state.interface_state,
+         ))
+     }
+@@ -103,11 +111,16 @@
+ pub struct JtagDtm<'probe> {
+     probe: JtagChain<'probe>,
+     state: &'probe mut DtmState,
++    idle_floor: u8,
+ }
+ 
+ impl<'probe> JtagDtm<'probe> {
+     fn new(probe: JtagChain<'probe>, state: &'probe mut DtmState) -> Self {
+-        Self { probe, state }
++        Self {
++            probe,
++            state,
++            idle_floor: 0,
++        }
+     }
+ 
+     fn tap_reset(&mut self) -> Result<(), DebugProbeError> {
+@@ -306,7 +319,7 @@
+         }
+ 
+         // Setup the number of idle cycles between JTAG accesses
+-        self.state.idle_cycles = idle_cycles as u8;
++        self.state.idle_cycles = (idle_cycles as u8).max(self.idle_floor);
+         self.state.abits = abits;
+ 
+         Ok(())
+@@ -359,6 +372,11 @@
+         self.execute_with_timeout(JTAG_COMMAND_TIMEOUT)
+     }
+ 
++    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
++        self.state.pipelined = true;
++        self.execute()
++    }
++
+     fn schedule_write(
+         &mut self,
+         address: u64,
+@@ -752,6 +770,7 @@
+ 
+     fn execute(&mut self) -> Result<(), RiscvError> {
+         let mut cmds = std::mem::take(&mut self.state.queued_commands);
++        let no_replay = std::mem::take(&mut self.state.pipelined);
+ 
+         let mut started = Instant::now();
+         let mut previous_queue_len = cmds.len();
+@@ -769,6 +788,10 @@
+                                 DmiOperationError::RequestInProgress => {
+                                     self.clear_error_state()?;
+ 
++                                    if no_replay {
++                                        return Err(RiscvError::DtmOperationFailed);
++                                    }
++
+                                     // queue up the remaining commands when we retry
+                                     cmds.consume(e.results.len());
+                                     self.state.jtag_results.merge_from(e.results);
+@@ -809,6 +832,16 @@
+         Ok(())
+     }
+ 
++    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
++        if !self.state.queued_commands.is_empty() {
++            let completion = self.schedule_dmi_register_access(DmiOperation::NoOp)?;
++            self.state.pipelined = true;
++            self.execute()?;
++            self.read_deferred_result(completion)?;
++        }
++        Ok(())
++    }
++
+     fn schedule_write(
+         &mut self,
+         address: u64,
+@@ -1081,6 +1114,8 @@
+         reads: Vec<u64>,
+         writes: Vec<(u64, u32)>,
+         max_idle: u32,
++        sba_cursor: u32,
++        sba_committed: Vec<(u32, u32)>,
+     }
+ 
+     impl DmiProbe {
+@@ -1097,6 +1132,8 @@
+                 reads: Vec::new(),
+                 writes: Vec::new(),
+                 max_idle: 0,
++                sba_cursor: 0,
++                sba_committed: Vec::new(),
+             }
+         }
+     }
+@@ -1178,6 +1215,15 @@
+                                     };
+                                 } else if operation == 2 {
+                                     self.writes.push((address, (bits >> 2) as u32));
++                                    if !self.sticky {
++                                        let value = (bits >> 2) as u32;
++                                        if address == 0x39 {
++                                            self.sba_cursor = value;
++                                        } else if address == 0x3c {
++                                            self.sba_committed.push((self.sba_cursor, value));
++                                            self.sba_cursor += 4;
++                                        }
++                                    }
+                                     if self.writes.len() == self.busy_on_write {
+                                         self.sticky = true;
+                                     }
+@@ -1275,6 +1321,27 @@
+     }
+ 
+     #[test]
++    fn sba_busy_after_bus_address_advances_never_replays() {
++        let mut probe = DmiProbe::new(usize::MAX);
++        probe.busy_on_write = 2;
++        let mut state = DtmState {
++            abits: 7,
++            ..Default::default()
++        };
++        let mut dtm = JtagDtm::new(JtagChain::new(&mut probe), &mut state);
++        dtm.schedule_write(0x39, 0x20000).unwrap();
++        dtm.schedule_write(0x3c, 11).unwrap();
++        dtm.schedule_write(0x3c, 22).unwrap();
++        assert!(matches!(
++            dtm.execute_no_replay(),
++            Err(RiscvError::DtmOperationFailed)
++        ));
++        assert_eq!(probe.sba_committed, [(0x20000, 11)]);
++        assert_eq!(probe.sba_cursor, 0x20004);
++        assert_eq!(probe.writes, [(0x39, 0x20000), (0x3c, 11), (0x3c, 22)]);
++    }
++
++    #[test]
+     fn dmi_busy_retries_the_write_whose_response_was_busy() {
+         let mut probe = DmiProbe::new(usize::MAX);
+         probe.busy_on_write = 1;
+diff --git a/probe-rs/src/architecture/riscv/dtm/wlink_dtm.rs b/probe-rs/src/architecture/riscv/dtm/wlink_dtm.rs
+--- a/probe-rs/src/architecture/riscv/dtm/wlink_dtm.rs
++++ b/probe-rs/src/architecture/riscv/dtm/wlink_dtm.rs
+@@ -164,6 +164,29 @@
+         }
+     }
+ 
++    fn execute_pending(&mut self, retry: bool) -> Result<(), RiscvError> {
++        for (id, op) in std::mem::take(&mut self.state.pending) {
++            let result = if retry {
++                self.dmi_operation_with_retry(op, COMMAND_TIMEOUT)?
++            } else {
++                match self.perform_dmi_operation(op)? {
++                    Ok(value) => value,
++                    Err(_) => {
++                        self.clear_error_state()?;
++                        return Err(RiscvError::DtmOperationFailed);
++                    }
++                }
++            };
++            if let Some(handle_id) = id {
++                self.state
++                    .results
++                    .push(&handle_id, CommandResult::U32(result));
++            }
++        }
++
++        Ok(())
++    }
++
+     fn dmi_operation_with_timeout(
+         &mut self,
+         op: DmiOperation,
+@@ -219,16 +242,11 @@
+     }
+ 
+     fn execute(&mut self) -> Result<(), RiscvError> {
+-        for (id, op) in std::mem::take(&mut self.state.pending) {
+-            let result = self.dmi_operation_with_retry(op, COMMAND_TIMEOUT)?;
+-            if let Some(handle_id) = id {
+-                self.state
+-                    .results
+-                    .push(&handle_id, CommandResult::U32(result));
+-            }
+-        }
++        self.execute_pending(true)
++    }
+ 
+-        Ok(())
++    fn execute_no_replay(&mut self) -> Result<(), RiscvError> {
++        self.execute_pending(false)
+     }
+ 
+     fn schedule_write(
+diff --git a/probe-rs/src/probe/hpmprobe/mod.rs b/probe-rs/src/probe/hpmprobe/mod.rs
+--- a/probe-rs/src/probe/hpmprobe/mod.rs
++++ b/probe-rs/src/probe/hpmprobe/mod.rs
+@@ -616,7 +616,17 @@
+     > {
+         match self.mode {
+             HpmProbeMode::Direct => Ok(Box::new(HpmProbeDtmBuilder::new(self))),
+-            HpmProbeMode::RawJtag => Ok(Box::new(JtagDtmBuilder::new(self))),
++            HpmProbeMode::RawJtag => {
++                // Qualify the logical DMI Idle floor separately for each wire mode.
++                let idle_floor = match (self.physical_transport, self.clock_hz) {
++                    (HpmProbeTransport::Jtag, 50_000_000) => 24,
++                    (HpmProbeTransport::Cjtag, 50_000_000) => 16,
++                    _ => 0,
++                };
++                Ok(Box::new(
++                    JtagDtmBuilder::new(self).with_idle_floor(idle_floor),
++                ))
++            }
+         }
+     }
+ 

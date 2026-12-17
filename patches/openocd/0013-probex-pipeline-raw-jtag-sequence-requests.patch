@@ -1,0 +1,305 @@
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -60,6 +60,7 @@
+ static bool raw_mode;
+ static bool raw_packed_supported;
+ static bool raw_sequence_supported;
++static bool usb_pipeline_enabled;
+ static bool dmi_batch_enabled;
+ static bool dmi_batch_configured;
+ static bool feature_enabled[HPM_PROBER_FEATURE_COUNT] = {true, true, true};
+@@ -69,8 +70,7 @@
+ static uint32_t firmware_capabilities[2];
+ static bool capabilities_known[2];
+ 
+-static int hpm_prober_exchange(uint8_t tunnel, const uint8_t *payload, unsigned int size,
+-		uint8_t *reply, unsigned int *reply_size)
++static int hpm_prober_send(uint8_t tunnel, const uint8_t *payload, unsigned int size)
+ {
+ 	uint8_t frame[HPM_MAX_PAYLOAD + 4];
+ 	int transferred = 0;
+@@ -96,29 +96,40 @@
+ 			goto io_error;
+ 		}
+ 	}
+-	ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame, sizeof(frame),
++	return ERROR_OK;
++io_error:
++	LOG_ERROR("hpm_probex: USB write failed or was short; reconnect the probe");
++	failure = 1;
++	return ERROR_FAIL;
++}
++
++static int hpm_prober_receive(uint8_t tunnel, uint8_t opcode, uint8_t *reply, unsigned int *reply_size)
++{
++	uint8_t frame[HPM_MAX_PAYLOAD + 4];
++	int transferred;
++	int ret = jtag_libusb_bulk_read(device, HPM_EP_IN, (char *)frame, sizeof(frame),
+ 		LIBUSB_TIMEOUT_MS, &transferred);
+ 	if (ret != ERROR_OK || transferred < 6) {
+ 		goto io_error;
+ 	}
+ 	unsigned int n = frame[2] | (frame[3] << 8);
+ 	if (frame[0] != tunnel || (frame[1] & ~0x04) != 1 || n + 4 != (unsigned int)transferred ||
+-			n < 2 || frame[4] != payload[0] || n > *reply_size) {
++			n < 2 || frame[4] != opcode || n > *reply_size) {
+ 		LOG_ERROR("hpm_probex: malformed response; reconnect the probe");
+ 		failure = 1;
+ 		return ERROR_FAIL;
+ 	}
+ 	if (frame[5] != 0) {
+-		if (tunnel == 0 && payload[0] == 0x2b && frame[5] == 1)
++		if (tunnel == 0 && opcode == 0x2b && frame[5] == 1)
+ 			return ERROR_NOT_IMPLEMENTED;
+-		if (tunnel == 0 && payload[0] == 0x29 && frame[5] == 4)
++		if (tunnel == 0 && opcode == 0x29 && frame[5] == 4)
+ 			return ERROR_WAIT;
+ 		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x",
+-			tunnel, payload[0], frame[5]);
++			tunnel, opcode, frame[5]);
+ 		return ERROR_FAIL;
+ 	}
+ 	/* Missing extension words in older firmware describe no capabilities. */
+-	if (tunnel == 1 && payload[0] == 1 && n >= 27) {
++	if (tunnel == 1 && opcode == 1 && n >= 27) {
+ 		firmware_capabilities[0] = frame[13] | ((uint32_t)frame[14] << 8) |
+ 			((uint32_t)frame[15] << 16) | ((uint32_t)frame[16] << 24);
+ 		capabilities_known[0] = true;
+@@ -133,11 +144,19 @@
+ 	*reply_size = n;
+ 	return ERROR_OK;
+ io_error:
+-	LOG_ERROR("hpm_probex: USB transfer failed or was short; reconnect the probe");
++	LOG_ERROR("hpm_probex: USB read failed or was short; reconnect the probe");
+ 	failure = 1;
+ 	return ERROR_FAIL;
+ }
+ 
++static int hpm_prober_exchange(uint8_t tunnel, const uint8_t *payload, unsigned int size,
++		uint8_t *reply, unsigned int *reply_size)
++{
++	if (hpm_prober_send(tunnel, payload, size) != ERROR_OK)
++		return ERROR_FAIL;
++	return hpm_prober_receive(tunnel, payload[0], reply, reply_size);
++}
++
+ static int hpm_read_idcode(uint32_t *id)
+ {
+ 	if (hpm_uses_wch())
+@@ -588,54 +607,106 @@
+ 	unsigned int last_bits;
+ };
+ 
+-static struct hpm_sequence_packet sequence_packet;
++#define HPM_SEQUENCE_PIPELINE_DEPTH 2U
++
++/* The firmware sends responses in request order. Keep the scan-field
++ * destinations with each request until its own response has arrived. */
++static struct hpm_sequence_packet sequence_packets[HPM_SEQUENCE_PIPELINE_DEPTH];
++static unsigned int sequence_head;
++static unsigned int sequence_pending;
++
++static struct hpm_sequence_packet *hpm_sequence_build_packet(void)
++{
++	return &sequence_packets[(sequence_head + sequence_pending) % HPM_SEQUENCE_PIPELINE_DEPTH];
++}
+ 
+ static void hpm_sequence_reset_packet(void)
+ {
+-	sequence_packet.request[0] = 7;
+-	sequence_packet.request[1] = 0;
+-	sequence_packet.length = 2;
+-	sequence_packet.reply_length = 2;
+-	sequence_packet.clocks = 0;
+-	sequence_packet.records = 0;
+-	sequence_packet.last_offset = 0;
+-	sequence_packet.last_bits = 0;
++	struct hpm_sequence_packet *packet = hpm_sequence_build_packet();
++	packet->request[0] = 7;
++	packet->request[1] = 0;
++	packet->length = 2;
++	packet->reply_length = 2;
++	packet->clocks = 0;
++	packet->records = 0;
++	packet->last_offset = 0;
++	packet->last_bits = 0;
++}
++
++static int hpm_sequence_fail(void)
++{
++	/* A submitted successor may already have clocked the TAP. Do not
++	 * reuse the USB session or replay a scan whose completion is unknown. */
++	if (sequence_pending)
++		failure = 1;
++	sequence_head = 0;
++	sequence_pending = 0;
++	hpm_sequence_reset_packet();
++	raw_failed = true;
++	return ERROR_FAIL;
+ }
+ 
+-static int hpm_sequence_flush(void)
++static int hpm_sequence_receive(void)
+ {
+-	struct hpm_sequence_packet *packet = &sequence_packet;
+-	if (!packet->records)
+-		return ERROR_OK;
++	const struct hpm_sequence_packet *packet = &sequence_packets[sequence_head];
+ 	uint8_t response[HPM_MAX_PAYLOAD];
+ 	unsigned int length = sizeof(response);
+-	packet->request[1] = packet->records;
+-	if (hpm_prober_exchange(2, packet->request, packet->length, response, &length) != ERROR_OK ||
+-			length != packet->reply_length) {
+-		raw_failed = true;
+-		hpm_sequence_reset_packet();
+-		return ERROR_FAIL;
+-	}
++	if (hpm_prober_receive(2, packet->request[0], response, &length) != ERROR_OK ||
++			length != packet->reply_length)
++		return hpm_sequence_fail();
++
+ 	unsigned int offset = 2;
+ 	for (unsigned int i = 0; i < packet->records; i++) {
+-		struct hpm_sequence_capture *capture = &packet->captures[i];
++		const struct hpm_sequence_capture *capture = &packet->captures[i];
+ 		if (!capture->buffer)
+ 			continue;
+ 		bit_copy(capture->buffer, capture->bit_offset, response + offset, 0, capture->bits);
+ 		offset += (capture->bits + 7U) / 8U;
+ 	}
++	sequence_head = (sequence_head + 1U) % HPM_SEQUENCE_PIPELINE_DEPTH;
++	sequence_pending--;
++	return ERROR_OK;
++}
++
++static int hpm_sequence_submit(void)
++{
++	struct hpm_sequence_packet *packet = hpm_sequence_build_packet();
++	if (!packet->records)
++		return ERROR_OK;
++
++	packet->request[1] = packet->records;
++	if (hpm_prober_send(2, packet->request, packet->length) != ERROR_OK)
++		return hpm_sequence_fail();
++	sequence_pending++;
++	unsigned int depth = usb_pipeline_enabled ? HPM_SEQUENCE_PIPELINE_DEPTH : 1U;
++	if (sequence_pending == depth && hpm_sequence_receive() != ERROR_OK)
++		return ERROR_FAIL;
+ 	hpm_sequence_reset_packet();
+ 	return ERROR_OK;
+ }
+ 
++static int hpm_sequence_flush(void)
++{
++	if (hpm_sequence_submit() != ERROR_OK)
++		return ERROR_FAIL;
++	while (sequence_pending) {
++		if (hpm_sequence_receive() != ERROR_OK)
++			return ERROR_FAIL;
++	}
++	return ERROR_OK;
++}
++
+ /* Append constant-TMS clocks. TDI and TDO bit offsets refer to field data. */
+ static int hpm_sequence_append(bool tms, const uint8_t *out, unsigned int out_offset,
+ 		uint8_t *in, unsigned int in_offset, unsigned int bits)
+ {
+-	struct hpm_sequence_packet *packet = &sequence_packet;
+ 	while (bits) {
+-		if (packet->clocks == sequence_max_clocks && hpm_sequence_flush() != ERROR_OK)
+-			return ERROR_FAIL;
++		struct hpm_sequence_packet *packet = hpm_sequence_build_packet();
++		if (packet->clocks == sequence_max_clocks) {
++			if (hpm_sequence_submit() != ERROR_OK)
++				return ERROR_FAIL;
++			continue;
++		}
+ 		unsigned int budget = sequence_max_clocks - packet->clocks;
+ 		bool merge = !in && packet->records && packet->last_bits < 64U &&
+ 			(packet->request[packet->last_offset] & 0xc0U) == (tms ? 0x40U : 0U);
+@@ -649,7 +720,7 @@
+ 		if ((!merge && packet->records == HPM_SEQUENCE_RECORDS) ||
+ 				packet->length + added > max_payload ||
+ 				packet->reply_length + capture_bytes > max_payload) {
+-			if (hpm_sequence_flush() != ERROR_OK)
++			if (hpm_sequence_submit() != ERROR_OK)
+ 				return ERROR_FAIL;
+ 			continue;
+ 		}
+@@ -833,8 +904,7 @@
+ 			break;
+ 		}
+ 		if (result != ERROR_OK) {
+-			raw_failed = true;
+-			hpm_sequence_reset_packet();
++			hpm_sequence_fail();
+ 			return ERROR_JTAG_QUEUE_FAILED;
+ 		}
+ 	}
+@@ -1297,6 +1367,8 @@
+ 	raw_samples_count = 0;
+ 	raw_pending_sample = false;
+ 	raw_has_capture = false;
++	sequence_head = 0;
++	sequence_pending = 0;
+ 	raw_failed = false;
+ 	raw_packed_supported = false;
+ 	raw_sequence_supported = false;
+@@ -1381,8 +1453,12 @@
+ 		}
+ 		LOG_INFO("hpm_probex: raw JTAG %s", raw_sequence_supported ?
+ 			"sequences" : "packed cycles");
+-		if (raw_sequence_supported && sequence_queue_enabled)
++		if (raw_sequence_supported && sequence_queue_enabled) {
+ 			LOG_INFO("hpm_probex: native sequence queue enabled");
++			if (usb_pipeline_enabled)
++				LOG_INFO("hpm_probex: raw sequence USB pipeline enabled (depth %u)",
++						HPM_SEQUENCE_PIPELINE_DEPTH);
++		}
+ 	}
+ 	return ERROR_OK;
+ release:
+@@ -1513,6 +1589,16 @@
+ 	command_print(CMD, "sequence_queue: %s", sequence_queue_enabled ? "on" : "off");
+ 	return ERROR_OK;
+ }
++COMMAND_HANDLER(hpm_usb_pipeline_command)
++{
++	if (CMD_ARGC > 1)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	if (CMD_ARGC == 1)
++		COMMAND_PARSE_ON_OFF(CMD_ARGV[0], usb_pipeline_enabled);
++	command_print(CMD, "usb_pipeline: %s", usb_pipeline_enabled ? "on" : "off");
++	return ERROR_OK;
++}
++
+ COMMAND_HANDLER(hpm_dr41_batch_command)
+ {
+ 	if (CMD_ARGC != 1)
+@@ -1537,6 +1623,9 @@
+ }
+ 
+ static const struct command_registration hpm_subcommands[] = {
++	{ .name = "usb_pipeline", .handler = hpm_usb_pipeline_command, .mode = COMMAND_CONFIG,
++	  .help = "Allow two pending USB requests in the native raw JTAG sequence queue (default: off)",
++	  .usage = "[on|off]" },
+ 	{ .name = "arm_bulk_ram", .handler = hpm_arm_bulk_ram_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Enable native SWD writes in an explicitly configured RAM range.", .usage = "start bytes" },
+ 	{ .name = "dr41_batch", .handler = hpm_dr41_batch_command, .mode = COMMAND_CONFIG,
+--- a/doc/openocd.texi
++++ b/doc/openocd.texi
+@@ -2692,6 +2692,14 @@
+ current setting. This command can be used after initialization.
+ @end deffn
+ 
++@deffn {Config Command} {hpm_probex usb_pipeline} [on|off]
++Keep up to two USB sequence requests in flight for independent scans within
++the native raw JTAG or cJTAG queue. Enable this before @command{init} with
++Probe X firmware that supports queued vendor OUT requests. Responses are
++processed in order. Sleep, transport reset and the end of the OpenOCD JTAG
++queue wait for all replies. The default is @option{off}.
++@end deffn
++
+ @deffn {Command} {hpm_probex dmi_batch} on|off
+ Override automatic SBA v1 read batching. By default, batching follows the
+ availability of compact scans on four-wire JTAG or the native sequence queue

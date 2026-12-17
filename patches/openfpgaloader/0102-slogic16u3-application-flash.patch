@@ -1,0 +1,25 @@
+diff --git a/src/board.hpp b/src/board.hpp
+--- a/src/board.hpp
++++ b/src/board.hpp
+@@ -282,6 +282,7 @@
+ 	JTAG_BOARD("tangprimer20k",   "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("tangprimer25k",   "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_DEFAULT),
+ 	JTAG_BOARD("tangmega138k",    "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_DEFAULT),
++	JTAG_BOARD("slogic16u3",    "",                     "",             SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("tangmega138kpro", "",                     "",             SPI_FLASH, 0, 0, CABLE_MHZ(1)),
+ 	JTAG_BOARD("te0712_8",        "xc7a200tfbg484",       "",             SPI_FLASH, 0, 0, CABLE_MHZ(15)),
+ 	JTAG_BOARD("tec0117",         "",                     "ft2232",       SPI_FLASH, 0, 0, CABLE_DEFAULT),
+diff --git a/src/flashInterface.cpp b/src/flashInterface.cpp
+--- a/src/flashInterface.cpp
++++ b/src/flashInterface.cpp
+@@ -293,6 +293,10 @@
+ 		restore_flash_access_frequency();
+ 		flash.read_status_reg();
+ 		check_board_nor(flash, required_capacity);
++		const auto write_end = required_nor_value("OPENFPGALOADER_NOR_WRITE_END", 10, UINT32_MAX);
++		if (write_end && (!preserve_neighbors || write_end > flash.capacity_bytes() ||
++				write_end % flash.erase_granularity() || uint64_t(offset) + len > write_end))
++			throw std::runtime_error("Image or NOR erase geometry exceeds the board's writable region");
+ 		if (preserve_neighbors) {
+ 			ret = flash.program_range(offset, data, len, _spif_verify, _spif_rd_burst);
+ 		} else {

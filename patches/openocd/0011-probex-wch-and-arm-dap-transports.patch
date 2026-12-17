@@ -1,0 +1,381 @@
+diff --git a/src/jtag/core.c b/src/jtag/core.c
+index 3a2a556..a7441b7 100644
+--- a/src/jtag/core.c
++++ b/src/jtag/core.c
+@@ -1513,7 +1513,15 @@ int jtag_init_inner(struct command_context *cmd_ctx)
+ 			return ERROR_JTAG_INIT_FAILED;
+ 		}
+ 		uint32_t id;
+-		if (adapter_driver->jtag_ops->read_idcode(&id) != ERROR_OK) {
++		retval = adapter_driver->jtag_ops->read_idcode(&id);
++		if (retval == ERROR_NOT_IMPLEMENTED && adapter_driver->riscv_debug_ops &&
++				adapter_driver->riscv_debug_ops->dmi && !tap->expected_ids_cnt) {
++			/* A direct RISC-V transport can provide DMI without a physical TAP. */
++			tap->has_idcode = false;
++			jtag_notify_event(JTAG_TAP_EVENT_SETUP);
++			return ERROR_OK;
++		}
++		if (retval != ERROR_OK) {
+ 			LOG_ERROR("Adapter could not discover the target IDCODE");
+ 			return ERROR_JTAG_INIT_FAILED;
+ 		}
+diff --git a/src/jtag/drivers/hpm_prober.c b/src/jtag/drivers/hpm_prober.c
+index f64c54f..c088326 100644
+--- a/src/jtag/drivers/hpm_prober.c
++++ b/src/jtag/drivers/hpm_prober.c
+@@ -10,6 +10,8 @@
+ #include <jtag/adapter.h>
+ #include <jtag/interface.h>
+ #include <jtag/commands.h>
++#include <jtag/swd.h>
++#include <target/arm_adi_v5.h>
+ #include <helper/time_support.h>
+ #include <helper/binarybuffer.h>
+ #include <target/riscv/debug_defines.h>
+@@ -43,6 +45,15 @@ static int failure;
+ static int actual_khz = 1000;
+ static uint32_t configured_hz;
+ static uint8_t transport_type = 1;
++static bool wch_long_frame;
++static uint8_t arm_bypass_ir;
++static uint32_t arm_select;
++static bool arm_select_valid;
++
++static bool hpm_uses_wch(void)
++{
++	return transport_type == 5 || transport_type == 6;
++}
+ static bool configured;
+ static bool raw_mode;
+ static bool raw_packed_supported;
+@@ -96,6 +107,8 @@ static int hpm_prober_exchange(uint8_t tunnel, const uint8_t *payload, unsigned
+ 		return ERROR_FAIL;
+ 	}
+ 	if (frame[5] != 0) {
++		if (tunnel == 0 && payload[0] == 0x29 && frame[5] == 4)
++			return ERROR_WAIT;
+ 		LOG_ERROR("hpm_probex: tunnel 0x%02x opcode 0x%02x returned status 0x%02x",
+ 			tunnel, payload[0], frame[5]);
+ 		return ERROR_FAIL;
+@@ -123,6 +136,8 @@ io_error:
+ 
+ static int hpm_read_idcode(uint32_t *id)
+ {
++	if (hpm_uses_wch())
++		return ERROR_NOT_IMPLEMENTED;
+ 	uint8_t req = 1, rep[64];
+ 	unsigned int n = sizeof(rep);
+ 	if (hpm_prober_exchange(1, &req, 1, rep, &n) != ERROR_OK || n < 27) {
+@@ -134,6 +149,16 @@ static int hpm_read_idcode(uint32_t *id)
+ 
+ static int hpm_dtmcs(uint32_t out, uint32_t *in)
+ {
++	if (hpm_uses_wch()) {
++		/* OpenOCD's RISC-V layer uses this to choose its Debug 0.13 DMI
++		 * implementation. WCH has neither a JTAG DTMCS nor sticky DTM status. */
++		if (out && out != DTM_DTMCS_DMIRESET)
++			return ERROR_NOT_IMPLEMENTED;
++		if (in)
++			*in = 1U | (7U << 4);
++		return ERROR_OK;
++	}
++
+ 	uint8_t req = out ? 2 : 1, rep[64];
+ 	unsigned int n = sizeof(rep), offset = out ? 2 : 17;
+ 	if (out && out != DTM_DTMCS_DMIRESET) {
+@@ -972,6 +997,152 @@ static int hpm_execute_queue(struct jtag_command *queue)
+ 	}
+ 	return ERROR_OK;
+ }
++static int hpm_arm_access(uint8_t reg, bool ap, bool read, uint32_t *data)
++{
++	uint8_t req[10] = {0x29}, rep[7];
++	buf_set_u32(req + 1, 0, 32, configured_hz);
++	req[5] = (reg & 12) | (read ? 2 : 0) | (ap ? 1 : 0);
++	if (!read)
++		buf_set_u32(req + 6, 0, 32, *data);
++	unsigned int n = sizeof(rep);
++	int ret = hpm_prober_exchange(0, req, read ? 6 : sizeof(req), rep, &n);
++	if (ret != ERROR_OK)
++		return ret;
++	if (n != (read ? 7 : 3) || rep[2] != 1)
++		return ERROR_FAIL;
++	if (read && data)
++		*data = buf_get_u32(rep + 3, 0, 32);
++	return ERROR_OK;
++}
++
++static int hpm_arm_select(uint32_t value)
++{
++	if (arm_select_valid && arm_select == value)
++		return ERROR_OK;
++	int ret = hpm_arm_access(DP_SELECT, false, false, &value);
++	arm_select_valid = ret == ERROR_OK;
++	if (arm_select_valid)
++		arm_select = value;
++	return ret;
++}
++
++static int hpm_arm_dp_select(const struct adiv5_dap *dap, unsigned int reg)
++{
++	if (is_adiv6(dap) || (reg & ~0xfcU) || ((reg & 0xf0) && (reg & 0xf) != DP_CTRL_STAT))
++		return ERROR_NOT_IMPLEMENTED;
++	if ((reg & 0xf) == DP_CTRL_STAT)
++		return hpm_arm_select((arm_select & ~0xfU) | (reg >> 4));
++	return ERROR_OK;
++}
++
++static int hpm_arm_dp_read(struct adiv5_dap *dap, unsigned int reg, uint32_t *data)
++{
++	int ret = hpm_arm_dp_select(dap, reg);
++	return ret == ERROR_OK ? hpm_arm_access(reg, false, true, data) : ret;
++}
++
++static int hpm_arm_dp_write(struct adiv5_dap *dap, unsigned int reg, uint32_t data)
++{
++	int ret = hpm_arm_dp_select(dap, reg);
++	if (ret != ERROR_OK)
++		return ret;
++	if (reg == DP_SELECT)
++		return hpm_arm_select(data);
++	return hpm_arm_access(reg, false, false, &data);
++}
++
++static int hpm_arm_ap_select(const struct adiv5_ap *ap, unsigned int reg)
++{
++	if (is_adiv6(ap->dap) || ap->ap_num > 255 || (reg & ~0xfcU))
++		return ERROR_NOT_IMPLEMENTED;
++	return hpm_arm_select(((uint32_t)ap->ap_num << 24) | (reg & 0xf0) | (arm_select & 0xf));
++}
++
++static int hpm_arm_ap_read(struct adiv5_ap *ap, unsigned int reg, uint32_t *data)
++{
++	int ret = hpm_arm_ap_select(ap, reg);
++	if (ret == ERROR_OK)
++		ret = hpm_arm_access(reg, true, true, data);
++	if (ret == ERROR_OK && transport_is_dapdirect_swd())
++		ret = hpm_arm_access(DP_RDBUFF, false, true, data);
++	return ret;
++}
++
++static int hpm_arm_ap_write(struct adiv5_ap *ap, unsigned int reg, uint32_t data)
++{
++	int ret = hpm_arm_ap_select(ap, reg);
++	if (ret == ERROR_OK)
++		ret = hpm_arm_access(reg, true, false, &data);
++	if (ret == ERROR_OK && transport_is_dapdirect_swd())
++		ret = hpm_arm_access(DP_RDBUFF, false, true, NULL);
++	return ret;
++}
++
++static int hpm_arm_abort(struct adiv5_dap *dap, uint8_t *ack)
++{
++	int ret = hpm_arm_dp_write(dap, DP_ABORT, 1);
++	if (ret == ERROR_OK && ack)
++		*ack = transport_is_dapdirect_jtag() ? 2U : SWD_ACK_OK;
++	return ret;
++}
++
++static int hpm_arm_attach(void)
++{
++	const bool jtag = transport_is_dapdirect_jtag();
++	uint8_t req[6] = {jtag ? 0x2d : 0x28}, rep[7];
++	unsigned int n = sizeof(rep);
++	buf_set_u32(req + 1, 0, 32, configured_hz);
++	req[5] = arm_bypass_ir;
++	arm_select = 0;
++	arm_select_valid = false;
++	int ret = hpm_prober_exchange(0, req, jtag ? sizeof(req) : sizeof(req) - 1, rep, &n);
++	if (ret != ERROR_OK)
++		return ret;
++	if (n != (jtag ? 6 : 7) || (!jtag && rep[2] != SWD_ACK_OK))
++		return ERROR_FAIL;
++	configured = true;
++	return ERROR_OK;
++}
++
++static int hpm_arm_connect(struct adiv5_dap *dap)
++{
++	if (dap->multidrop_targetsel || is_adiv6(dap))
++		return ERROR_NOT_IMPLEMENTED;
++	dap_invalidate_cache(dap);
++	int ret = hpm_arm_attach();
++	if (ret == ERROR_OK)
++		ret = dap_dp_init(dap);
++	dap->do_reconnect = ret != ERROR_OK;
++	return ret;
++}
++
++static int hpm_arm_sequence(struct adiv5_dap *dap, enum swd_special_seq seq)
++{
++	(void)dap;
++	if (seq == LINE_RESET || (seq == JTAG_TO_SWD && transport_is_dapdirect_swd()) ||
++			(seq == SWD_TO_JTAG && transport_is_dapdirect_jtag()))
++		return hpm_arm_attach();
++	return ERROR_NOT_IMPLEMENTED;
++}
++
++static int hpm_arm_sync(struct adiv5_dap *dap)
++{
++	(void)dap;
++	return ERROR_OK; /* Register requests complete synchronously. */
++}
++
++static const struct dap_ops hpm_arm_dap_ops = {
++	.connect = hpm_arm_connect,
++	.send_sequence = hpm_arm_sequence,
++	.queue_dp_read = hpm_arm_dp_read,
++	.queue_dp_write = hpm_arm_dp_write,
++	.queue_ap_read = hpm_arm_ap_read,
++	.queue_ap_write = hpm_arm_ap_write,
++	.queue_ap_abort = hpm_arm_abort,
++	.run = hpm_arm_sync,
++	.sync = hpm_arm_sync,
++};
++
+ static int hpm_speed(int khz)
+ {
+ 	if (khz <= 0 || khz > INT_MAX / 1000) {
+@@ -982,10 +1153,15 @@ static int hpm_speed(int khz)
+ 		return ERROR_FAIL;
+ 	}
+ 	uint32_t hz = (uint32_t)khz * 1000;
+-	uint8_t req[] = { 0x21, transport_type, hz, hz >> 8, hz >> 16, hz >> 24 };
++	if (transport_is_dapdirect_swd() || transport_is_dapdirect_jtag()) {
++		configured_hz = hz;
++		actual_khz = khz;
++		return ERROR_OK;
++	}
++	uint8_t req[] = { 0x21, transport_type, hz, hz >> 8, hz >> 16, hz >> 24, wch_long_frame };
+ 	uint8_t rep[11];
+ 	unsigned int n = sizeof(rep);
+-	if (hpm_prober_exchange(0, req, sizeof(req), rep, &n) != ERROR_OK ||
++	if (hpm_prober_exchange(0, req, transport_type == 6 ? sizeof(req) : sizeof(req) - 1, rep, &n) != ERROR_OK ||
+ 			n != sizeof(rep) || rep[2] != transport_type) {
+ 		return ERROR_FAIL;
+ 	}
+@@ -993,7 +1169,8 @@ static int hpm_speed(int khz)
+ 	actual_khz = got / 1000;
+ 	configured_hz = got;
+ 	configured = true;
+-	LOG_INFO("hpm_probex: configured %s clock %u Hz", transport_type == 1 ? "JTAG" : "cJTAG", got);
++	LOG_INFO("hpm_probex: configured %s clock %u Hz", hpm_uses_wch() ? (transport_type == 5 ? "WCH SDI" : "WCH RVSWD") :
++		transport_type == 1 ? "JTAG" : "cJTAG", got);
+ 	return ERROR_OK;
+ }
+ static int hpm_khz(int khz, int *speed)
+@@ -1105,6 +1282,10 @@ static int hpm_init(void)
+ 	if (max_payload > HPM_MAX_PAYLOAD) {
+ 		max_payload = HPM_MAX_PAYLOAD;
+ 	}
++	if (raw_mode && hpm_uses_wch()) {
++		LOG_ERROR("hpm_probex: WCH transports require direct DMI mode");
++		goto release;
++	}
+ 	if (raw_mode) {
+ 		uint8_t req = 1, info[16];
+ 		bool raw_cjtag_supported = false;
+@@ -1196,8 +1377,22 @@ COMMAND_HANDLER(hpm_feature_command)
+ 	return ERROR_OK;
+ }
+ 
++COMMAND_HANDLER(hpm_arm_bypass_ir_command)
++{
++	if (CMD_ARGC != 1)
++		return ERROR_COMMAND_SYNTAX_ERROR;
++	unsigned int bits;
++	COMMAND_PARSE_NUMBER(uint, CMD_ARGV[0], bits);
++	if (bits > 28)
++		return ERROR_COMMAND_ARGUMENT_INVALID;
++	arm_bypass_ir = bits;
++	return ERROR_OK;
++}
++
+ COMMAND_HANDLER(hpm_transport_command)
+ {
++	if (adapter_driver != &hpm_prober_adapter_driver)
++		return ERROR_NOT_IMPLEMENTED;
+ 	if (CMD_ARGC != 1) {
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
+@@ -1205,6 +1400,11 @@ COMMAND_HANDLER(hpm_transport_command)
+ 		transport_type = 1;
+ 	} else if (!strcmp(CMD_ARGV[0], "cjtag")) {
+ 		transport_type = 2;
++	} else if (!strcmp(CMD_ARGV[0], "wch-sdi")) {
++		transport_type = 5;
++	} else if (!strcmp(CMD_ARGV[0], "wch-rvswd") || !strcmp(CMD_ARGV[0], "wch-rvswd-long")) {
++		transport_type = 6;
++		wch_long_frame = !strcmp(CMD_ARGV[0], "wch-rvswd-long");
+ 	} else {
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
+@@ -1212,6 +1412,8 @@ COMMAND_HANDLER(hpm_transport_command)
+ }
+ COMMAND_HANDLER(hpm_mode_command)
+ {
++	if (adapter_driver != &hpm_prober_adapter_driver)
++		return ERROR_NOT_IMPLEMENTED;
+ 	if (CMD_ARGC != 1) {
+ 		return ERROR_COMMAND_SYNTAX_ERROR;
+ 	}
+@@ -1262,9 +1464,11 @@ static const struct command_registration hpm_subcommands[] = {
+ 	{ .name = "feature", .handler = hpm_feature_command, .mode = COMMAND_ANY,
+ 	  .help = "Query or enable probe-side memory offloads", .usage = "[sba|progbuf|abstract [on|off]]" },
+ 	{ .name = "transport", .handler = hpm_transport_command, .mode = COMMAND_CONFIG,
+-	  .help = "Select physical four-wire JTAG or two-wire cJTAG", .usage = "jtag|cjtag" },
++	  .help = "Select physical four-wire JTAG or two-wire cJTAG", .usage = "jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-long" },
+ 	{ .name = "mode", .handler = hpm_mode_command, .mode = COMMAND_CONFIG,
+ 	  .help = "Force raw JTAG scans or use direct probe operations", .usage = "raw|direct" },
++	{ .name = "arm_bypass_ir", .handler = hpm_arm_bypass_ir_command, .mode = COMMAND_CONFIG,
++	  .help = "IR width of the single TAP after the Arm ADIv5 TAP", .usage = "0..28" },
+ 	{ .name = "dmi_batch", .handler = hpm_dmi_batch_command, .mode = COMMAND_ANY,
+ 	  .help = "Enable queued raw JTAG DMI reads when supported by the DM", .usage = "on|off" },
+ 	COMMAND_REGISTRATION_DONE
+@@ -1276,9 +1480,21 @@ static const struct command_registration hpm_commands[] = {
+ };
+ static struct jtag_interface hpm_jtag = { .execute_queue = hpm_execute_queue, .read_idcode = hpm_read_idcode };
+ struct adapter_driver hpm_prober_adapter_driver = {
+-	.name = "hpm_probex", .transport_ids = TRANSPORT_JTAG,
++	.name = "hpm_probex",
++	.transport_ids = TRANSPORT_JTAG,
+ 	.transport_preferred_id = TRANSPORT_JTAG, .commands = hpm_commands,
+ 	.init = hpm_init, .quit = hpm_quit, .speed = hpm_speed,
+ 	.khz = hpm_khz, .speed_div = hpm_speed_div, .jtag_ops = &hpm_jtag,
+ 	.capabilities = &hpm_capabilities, .riscv_debug_ops = &hpm_riscv_debug_ops,
+ };
++
++/* OpenOCD allows one JTAG transport per adapter declaration. Keep the raw
++ * RISC-V/JTAG adapter selectable under its existing name. */
++struct adapter_driver hpm_prober_arm_adapter_driver = {
++	.name = "hpm_probex_dap",
++	.transport_ids = TRANSPORT_DAPDIRECT_SWD | TRANSPORT_DAPDIRECT_JTAG,
++	.transport_preferred_id = TRANSPORT_DAPDIRECT_SWD, .commands = hpm_commands,
++	.init = hpm_init, .quit = hpm_quit, .speed = hpm_speed,
++	.khz = hpm_khz, .speed_div = hpm_speed_div,
++	.dap_jtag_ops = &hpm_arm_dap_ops, .dap_swd_ops = &hpm_arm_dap_ops,
++};
+diff --git a/src/jtag/interface.h b/src/jtag/interface.h
+index d5b3bc6..a393e6f 100644
+--- a/src/jtag/interface.h
++++ b/src/jtag/interface.h
+@@ -441,6 +441,7 @@ extern struct adapter_driver dmem_dap_adapter_driver;
+ extern struct adapter_driver dummy_adapter_driver;
+ extern struct adapter_driver ep93xx_adapter_driver;
+ extern struct adapter_driver hpm_prober_adapter_driver;
++extern struct adapter_driver hpm_prober_arm_adapter_driver;
+ extern struct adapter_driver esp_usb_adapter_driver;
+ extern struct adapter_driver eud_adapter_driver;
+ extern struct adapter_driver ft232r_adapter_driver;
+diff --git a/src/jtag/interfaces.c b/src/jtag/interfaces.c
+index ad218d0..d031367 100644
+--- a/src/jtag/interfaces.c
++++ b/src/jtag/interfaces.c
+@@ -79,6 +79,7 @@ struct adapter_driver *adapter_drivers[] = {
+ #endif
+ #if BUILD_HPM_PROBER == 1
+ 		&hpm_prober_adapter_driver,
++		&hpm_prober_arm_adapter_driver,
+ #endif
+ #if BUILD_ESP_USB_JTAG == 1
+ 		&esp_usb_adapter_driver,

@@ -28,10 +28,11 @@ resolver = "3"
 
 [features]
 default = []
-embedded-mcp-http = ["dep:probex-mcp", "probex-mcp/http"]
+embedded-mcp-http = ["dep:getrandom", "dep:probex-mcp", "probex-mcp/http"]
 
 [dependencies]
 crc32fast = "1"
+getrandom = { version = "0.4", optional = true }
 eframe = { version = "=0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 probex-core = { path = "../crates/probex-core" }
 probex-cortex = { path = "../crates/probex-cortex", features = ["bundled-catalog"] }

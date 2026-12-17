@@ -2444,6 +2444,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "eframe",
+ "getrandom 0.4.3",
  "ihex",
  "libc",
  "probex-core",

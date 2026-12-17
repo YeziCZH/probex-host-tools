@@ -13,7 +13,7 @@ use std::{
 
 use probex_mcp::{http::run_http_listener_until, McpContext, McpServer, ResponseTextMode, Toolset};
 use probex_proto::{AgentSafetyPolicy, DaemonPolicy};
-use probex_runtime::{ipc::auth::AgentToken, RuntimeClient};
+use probex_runtime::RuntimeClient;
 
 pub struct EmbeddedMcp {
     shutdown: Arc<AtomicBool>,
@@ -32,7 +32,7 @@ impl EmbeddedMcp {
         listener
             .set_nonblocking(false)
             .map_err(|error| format!("configure embedded MCP listener: {error}"))?;
-        let token = fresh_token();
+        let token = fresh_token()?;
         let auth = token.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = shutdown.clone();
@@ -83,10 +83,15 @@ impl Drop for EmbeddedMcp {
     }
 }
 
-fn fresh_token() -> String {
-    AgentToken::generate()
-        .expect("OS CSPRNG is required for the embedded MCP Bearer token")
-        .hex()
+fn fresh_token() -> Result<String, String> {
+    use std::fmt::Write;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("generate embedded MCP token: {error}"))?;
+    let mut token = String::with_capacity(64);
+    for byte in bytes {
+        write!(token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(token)
 }
 
 #[cfg(test)]
@@ -95,9 +100,10 @@ mod tests {
 
     #[test]
     fn generated_tokens_are_nonempty_and_vary() {
-        let left = fresh_token();
-        let right = fresh_token();
+        let left = fresh_token().unwrap();
+        let right = fresh_token().unwrap();
         assert_eq!(left.len(), 64);
+        assert!(left.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(left, right);
     }
 

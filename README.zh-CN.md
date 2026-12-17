@@ -2,6 +2,12 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[![Host tools](https://github.com/probex-embedded/probex-host-tools/actions/workflows/host-tools.yml/badge.svg)](https://github.com/probex-embedded/probex-host-tools/actions/workflows/host-tools.yml)
+
+从 [Releases](https://github.com/probex-embedded/probex-host-tools/releases) 下载 Windows x86_64（ZIP）、Linux x86_64 或 macOS arm64 / x86_64（tar.gz）便携包。解压后保留目录结构。各包包含 Desktop、SPI 和 FPGA 编程器、CLI、GDB Server、MCP 及 FPGA 后端。Linux 和 macOS 另含 Unix 套接字守护进程 `probexd`。这些包未做发行签名或公证。
+
+PR 在四种环境运行测试。`main` 推送和手动运行还会构建、解压验证并上传 Actions 产物。维护者推送以 `v` 加数字开头的版本标签（如 `v1.2.3`）后，四项任务全部通过才会发布 GitHub Release 和 `SHA256SUMS`。含连字符的标签发布为预发布版。
+
 **快速开始**　在仓库根目录运行以下命令，查看 CLI 帮助，无需连接探针。
 
 ```sh

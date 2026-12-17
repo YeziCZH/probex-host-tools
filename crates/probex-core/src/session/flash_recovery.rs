@@ -188,7 +188,23 @@ impl Store {
     fn read(path: &Path) -> Result<Option<Record>, ProberError> {
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Windows also reports NotFound for a path below a regular file.
+                // Only a missing journal under a usable directory is benign.
+                for parent in path.ancestors().skip(1) {
+                    match fs::metadata(parent) {
+                        Ok(meta) if meta.is_dir() => break,
+                        Ok(_) => {
+                            return Err(error(format!("not a directory: {}", parent.display())))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(error(format!("cannot inspect {}: {e}", parent.display())))
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(error(format!("cannot read {}: {e}", path.display()))),
         };
         let mut bytes = Vec::new();

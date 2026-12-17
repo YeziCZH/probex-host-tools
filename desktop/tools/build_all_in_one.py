@@ -214,34 +214,17 @@ def main() -> int:
 
     if not args.skip_build:
         # 1. Companion binaries from ./ (pinned Rust 1.87.0)
+        packages = ["probex-cli", "probex-gdbserver", "probex-mcp"]
+        features = [
+            "probex-cli/cortex-m", "probex-gdbserver/cortex-m",
+            "probex-mcp/cortex-m-bundled", "probex-mcp/http",
+        ]
         if not windows:
-            cargo_build(
-                host_tools_dir,
-                ["-p", "probex-runtime", "--features", "cortex-flash", "--bin", "probexd"],
-                profile=args.profile,
-                target=args.target,
-                offline=args.offline,
-                jobs=args.jobs,
-            )
+            packages.append("probex-runtime")
+            features.append("probex-runtime/cortex-flash")
         cargo_build(
             host_tools_dir,
-            ["-p", "probex-mcp", "--features", "cortex-m-bundled,http"],
-            profile=args.profile,
-            target=args.target,
-            offline=args.offline,
-            jobs=args.jobs,
-        )
-        cargo_build(
-            host_tools_dir,
-            ["-p", "probex-cli", "--features", "cortex-m"],
-            profile=args.profile,
-            target=args.target,
-            offline=args.offline,
-            jobs=args.jobs,
-        )
-        cargo_build(
-            host_tools_dir,
-            ["-p", "probex-gdbserver", "--features", "cortex-m"],
+            [*(f"--package={name}" for name in packages), "--bins", "--features", ",".join(features)],
             profile=args.profile,
             target=args.target,
             offline=args.offline,
@@ -268,7 +251,6 @@ def main() -> int:
         desktop_bin_dir / f"probex-desktop{suffix}",
         desktop_bin_dir / f"probex-spi-programmer{suffix}",
         desktop_bin_dir / f"probex-fpga-programmer{suffix}",
-
         host_bin_dir / f"probex-mcp{suffix}",
         host_bin_dir / f"probex-cli{suffix}",
         host_bin_dir / f"probex-gdbserver{suffix}",

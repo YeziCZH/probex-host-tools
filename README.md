@@ -2,6 +2,12 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[![Host tools](https://github.com/probex-embedded/probex-host-tools/actions/workflows/host-tools.yml/badge.svg)](https://github.com/probex-embedded/probex-host-tools/actions/workflows/host-tools.yml)
+
+Download portable builds from [Releases](https://github.com/probex-embedded/probex-host-tools/releases) for Windows x86_64 (ZIP), Linux x86_64 or macOS arm64 / x86_64 (tar.gz). Keep the extracted directory intact. Each bundle includes Desktop, the SPI and FPGA programmers, CLI, GDB server, MCP and the FPGA backend. Linux and macOS also include the Unix socket daemon `probexd`. These builds have no distribution signature or notarization.
+
+Pull requests run tests on all four runners. Pushes to `main` and manual runs also build, extract, verify and upload Actions artifacts. Pushing a version tag beginning with `v` and a digit (such as `v1.2.3`) publishes a GitHub Release with `SHA256SUMS` only after all four jobs pass. Tags containing a hyphen produce prereleases.
+
 **Quick start**  Run these commands from the repository root to inspect the CLI without a probe.
 
 ```sh

@@ -58,19 +58,29 @@ jobs:
           # The standalone SoftFloat prototype supports x86_64 Linux and MSVC only.
           args=()
           if [[ "$RUNNER_OS" == macOS ]]; then args+=(--exclude rv32-breakpoint-step); fi
-          cargo test --workspace --locked --all-features "${args[@]}"
+          cargo test --workspace --locked --no-fail-fast --all-features "${args[@]}"
       - name: Test Desktop
         working-directory: desktop
         run: cargo test --locked --features embedded-mcp-http
+      - name: Install Windows FPGA build tools
+        if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        id: msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-ninja
+
       - name: Build portable release
         if: github.event_name != 'pull_request'
         run: |
-          args=()
+          curl -fsSL --retry 3 https://codeload.github.com/trabucayre/openFPGALoader/tar.gz/ea44bb1beab9057da40815ef34df3e5b05938e76 -o loader.tar.gz
+          args=(--fpga-archive loader.tar.gz)
           if [[ "$RUNNER_OS" == Windows ]]; then
-            args+=(--skip-fpga)
-          else
-            curl -fsSL --retry 3 https://codeload.github.com/trabucayre/openFPGALoader/tar.gz/ea44bb1beab9057da40815ef34df3e5b05938e76 -o loader.tar.gz
-            args+=(--fpga-archive loader.tar.gz)
+            curl -fsSL --retry 3 https://zlib.net/zlib-1.4.tar.gz -o zlib.tar.gz
+            export PATH="$(cygpath -u '${{ steps.msys.outputs.msys2-location }}')/clang64/bin:$PATH"
+            export CMAKE_GENERATOR=Ninja
+            printf 'set(CMAKE_C_COMPILER clang)\nset(CMAKE_CXX_COMPILER clang++)\n' > clang.cmake
+            args+=(--zlib-archive zlib.tar.gz --cmake-toolchain clang.cmake)
           fi
           python desktop/tools/build_all_in_one.py "${args[@]}" --out-dir "dist/$PACKAGE" --package "dist/$PACKAGE.${{ matrix.ext }}"
           python scripts/verify_package.py "dist/$PACKAGE.${{ matrix.ext }}"

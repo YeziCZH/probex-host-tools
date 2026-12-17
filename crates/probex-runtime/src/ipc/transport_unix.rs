@@ -58,6 +58,8 @@ pub fn wait_for_connection(listener: &UnixListener, timeout: Duration) -> io::Re
 }
 
 pub fn serve_connection(mut stream: UnixStream, context: ConnectionContext) -> io::Result<()> {
+    // BSD sockets can inherit O_NONBLOCK from the accepting listener.
+    stream.set_nonblocking(false)?;
     // Bound incomplete handshakes, partial frames and blocked writers. The
     // normal idle wait uses poll and is independent of these I/O deadlines.
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;

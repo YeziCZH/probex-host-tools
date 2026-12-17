@@ -10,6 +10,10 @@ import subprocess
 import sys
 import tempfile
 
+DESKTOP = Path(__file__).resolve().parents[1] / "desktop"
+sys.path.insert(0, str(DESKTOP / "tools"))
+from build_all_in_one import bundle_version
+
 
 def verify(archive: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -23,10 +27,9 @@ def verify(archive: Path) -> None:
         revision = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
         if info["git_revision"] != revision or info["profile"] != "release":
             raise ValueError("Expected a release build of the current commit")
-        if os.environ.get("GITHUB_REF_TYPE") == "tag":
-            tag = os.environ["GITHUB_REF_NAME"]
-            if f"v{info['version']}" != tag:
-                raise ValueError(f"Bundle version {info['version']} does not match {tag}")
+        expected_version = bundle_version(DESKTOP)
+        if info["version"] != expected_version:
+            raise ValueError(f"Expected bundle version {expected_version}, got {info['version']}")
         files = {}
         for path in root.rglob("*"):
             if path.is_file() and path != manifest:

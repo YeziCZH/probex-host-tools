@@ -43,12 +43,40 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
+def tag_version(tag: str) -> str:
+    if not re.fullmatch(r"v[0-9][0-9A-Za-z.+_-]*", tag):
+        raise ValueError(f"Invalid release tag: {tag!r}")
+    return tag[1:]
+
+
 def bundle_version(desktop_dir: Path) -> str:
-    if os.environ.get("GITHUB_REF_TYPE") == "tag":
-        tag = os.environ.get("GITHUB_REF_NAME", "")
-        if not re.fullmatch(r"v[0-9][0-9A-Za-z.+_-]*", tag):
-            raise ValueError(f"Invalid release tag: {tag!r}")
-        return tag[1:]
+    root = desktop_dir.parent
+    ref_type = os.environ.get("GITHUB_REF_TYPE")
+    ref_name = os.environ.get("GITHUB_REF_NAME", "")
+    if ref_type == "tag":
+        return tag_version(ref_name)
+
+    # Actions can check out a detached HEAD. Only query the branch locally.
+    if not ref_type and git_revision(root):
+        ref_name = subprocess.check_output(
+            ["git", "branch", "--show-current"], cwd=root, text=True
+        ).strip()
+        ref_type = "branch"
+    if ref_type == "branch" and ref_name == "main":
+        try:
+            tag = subprocess.check_output(
+                ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"],
+                cwd=root, text=True, stderr=subprocess.PIPE,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError("main builds require Git history and a reachable version tag") from error
+        base = tag_version(tag)
+        revision = git_revision(root)
+        if not revision:
+            raise ValueError("Cannot determine the main build commit")
+        # SemVer permits only one build metadata separator.
+        return base + ("." if "+" in base else "+") + revision
+
     with (desktop_dir / "Cargo.toml").open("rb") as stream:
         return tomllib.load(stream)["package"]["version"]
 

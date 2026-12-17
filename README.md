@@ -8,7 +8,9 @@ Download portable builds from [Releases](https://github.com/probex-embedded/prob
 
 Pull requests run tests on all four runners. Pushes to `main` and manual runs also build, extract, verify and upload Actions artifacts. Pushing a version tag beginning with `v` and a digit (such as `v1.2.3`) publishes a GitHub Release with `SHA256SUMS` only after all four jobs pass. Tags containing a hyphen produce prereleases.
 
-Starting with the next tagged release, the top-level `BUILD-INFO.json` version, the About screens in Desktop and both programmers, and every ProbeX executable’s `--version` use the tag without its leading `v` (e.g. `v1.2.3-rc.1` → `1.2.3-rc.1`). Packaging verifies each executable and blocks publication on a mismatch. Untagged bundles use the Desktop version. Direct Cargo builds use each crate’s own version. The third-party openFPGALoader helper keeps its upstream version.
+Bundles built on `main` use the nearest reachable Git tag starting with `v` and a digit, without the leading `v`, plus the 12-character commit ID (e.g. `0.2.1+661a8aab384f`). Use a full checkout with tags for local packaging. Tagged releases use only the tag version (e.g. `v1.2.3-rc.1` → `1.2.3-rc.1`).
+
+The top-level `BUILD-INFO.json` version, the About screens in Desktop and both programmers, and each ProbeX executable’s `--version` share this value. Packaging verifies each executable and blocks publication on a mismatch. Other branch bundles use the Desktop version. Direct Cargo builds use each crate’s own version. The third-party openFPGALoader helper keeps its upstream version.
 
 **Quick start**  Run these commands from the repository root to inspect the CLI without a probe.
 

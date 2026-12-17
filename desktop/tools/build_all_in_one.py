@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,16 @@ def sha256(path: Path) -> str:
 def run(cmd: list[str], cwd: Path | None = None) -> None:
     print(f"+ {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def bundle_version(desktop_dir: Path) -> str:
+    if os.environ.get("GITHUB_REF_TYPE") == "tag":
+        tag = os.environ.get("GITHUB_REF_NAME", "")
+        if not re.fullmatch(r"v[0-9][0-9A-Za-z.+_-]*", tag):
+            raise ValueError(f"Invalid release tag: {tag!r}")
+        return tag[1:]
+    with (desktop_dir / "Cargo.toml").open("rb") as stream:
+        return tomllib.load(stream)["package"]["version"]
 
 
 def git_revision(root: Path) -> str | None:
@@ -209,8 +220,7 @@ def main() -> int:
     )
     suffix = ".exe" if windows else ""
 
-    with (desktop_dir / "Cargo.toml").open("rb") as stream:
-        version = tomllib.load(stream)["package"]["version"]
+    version = bundle_version(desktop_dir)
 
     if not args.skip_build:
         # 1. Companion binaries from ./ (pinned Rust 1.87.0)

@@ -38,6 +38,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Test release version selection
+        run: python desktop/tools/test_bundle_version.py
       - name: Linux development libraries
         if: runner.os == 'Linux'
         run: |

@@ -23,6 +23,10 @@ def verify(archive: Path) -> None:
         revision = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], text=True).strip()
         if info["git_revision"] != revision or info["profile"] != "release":
             raise ValueError("Expected a release build of the current commit")
+        if os.environ.get("GITHUB_REF_TYPE") == "tag":
+            tag = os.environ["GITHUB_REF_NAME"]
+            if f"v{info['version']}" != tag:
+                raise ValueError(f"Bundle version {info['version']} does not match {tag}")
         files = {}
         for path in root.rglob("*"):
             if path.is_file() and path != manifest:

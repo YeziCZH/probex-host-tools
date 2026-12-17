@@ -202,7 +202,7 @@ def main() -> int:
 
     desktop_dir = Path(__file__).resolve().parents[1]
     host_tools_dir = desktop_dir.parent
-    repo_root = host_tools_dir.parent
+    repo_root = host_tools_dir
 
     windows = os.name == "nt" or args.target_windows or (
         args.target is not None and "windows" in args.target
@@ -214,14 +214,15 @@ def main() -> int:
 
     if not args.skip_build:
         # 1. Companion binaries from ./ (pinned Rust 1.87.0)
-        cargo_build(
-            host_tools_dir,
-            ["-p", "probex-runtime", "--features", "cortex-flash", "--bin", "probexd"],
-            profile=args.profile,
-            target=args.target,
-            offline=args.offline,
-            jobs=args.jobs,
-        )
+        if not windows:
+            cargo_build(
+                host_tools_dir,
+                ["-p", "probex-runtime", "--features", "cortex-flash", "--bin", "probexd"],
+                profile=args.profile,
+                target=args.target,
+                offline=args.offline,
+                jobs=args.jobs,
+            )
         cargo_build(
             host_tools_dir,
             ["-p", "probex-mcp", "--features", "cortex-m-bundled,http"],
@@ -267,11 +268,13 @@ def main() -> int:
         desktop_bin_dir / f"probex-desktop{suffix}",
         desktop_bin_dir / f"probex-spi-programmer{suffix}",
         desktop_bin_dir / f"probex-fpga-programmer{suffix}",
-        host_bin_dir / f"probexd{suffix}",
+
         host_bin_dir / f"probex-mcp{suffix}",
         host_bin_dir / f"probex-cli{suffix}",
         host_bin_dir / f"probex-gdbserver{suffix}",
     ]
+    if not windows:
+        required_bins.append(host_bin_dir / "probexd")
     missing = [str(path) for path in required_bins if not path.is_file()]
     if missing:
         raise SystemExit("Missing built binary:\n  " + "\n  ".join(missing))
@@ -281,6 +284,14 @@ def main() -> int:
     for binary in required_bins:
         shutil.copy2(binary, out_dir / binary.name)
     shutil.copy2(repo_root / "LICENSE", out_dir / "LICENSE")
+
+    shutil.copy2(repo_root / "THIRD_PARTY.md", out_dir)
+    for folder in (desktop_dir / "assets", desktop_dir / "tools"):
+        for path in folder.rglob("*"):
+            if path.is_file() and ("LICENSE" in path.name or "NOTICE" in path.name):
+                dest = out_dir / "licenses" / path.relative_to(desktop_dir)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
 
     # 3. FPGA backend (auto-reuse, build from archive, or download pinned archive)
     fpga_bundled = False
@@ -363,6 +374,8 @@ def main() -> int:
         "fpga_backend_bundled": fpga_bundled,
         "files": files,
     }
+    if windows:
+        del build_info["features"]["probexd"]
     manifest_path.write_text(json.dumps(build_info, indent=2) + "\n", encoding="utf-8")
 
     if not args.no_package:

@@ -215,7 +215,7 @@ def main():
         cmake_options.append("-DUSE_PKGCONFIG=OFF")
 
     desktop = Path(__file__).resolve().parents[1]
-    root = desktop.parent.parent
+    root = desktop.parent
     output = args.executable_dir.resolve() / "fpga"
     assets = desktop / "assets" / "fpga"
     patch_dir = desktop.parent / "patches" / "openfpgaloader"

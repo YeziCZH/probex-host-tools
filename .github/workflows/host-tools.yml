@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: BSD-3-Clause
+name: Host tools
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x86_64, ext: tar.gz }
+          - { runner: windows-2025, platform: windows-x86_64, ext: zip }
+          - { runner: macos-15, platform: macos-arm64, ext: tar.gz }
+          - { runner: macos-15-intel, platform: macos-x86_64, ext: tar.gz }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PACKAGE: probex-host-tools-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev libusb-1.0-0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev zlib1g-dev
+      - name: Check architecture and formatting
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all -- --check
+          ./scripts/check_architecture.sh --stage m2
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cd desktop
+          python tools/check_structure.py
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Test host tools
+        run: |
+          # The standalone SoftFloat prototype supports x86_64 Linux and MSVC only.
+          args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then args+=(--exclude rv32-breakpoint-step); fi
+          cargo test --workspace --locked --all-features "${args[@]}"
+      - name: Test Desktop
+        working-directory: desktop
+        run: cargo test --locked --features embedded-mcp-http
+      - name: Build portable release
+        if: github.event_name != 'pull_request'
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            args+=(--skip-fpga)
+          else
+            curl -fsSL --retry 3 https://codeload.github.com/trabucayre/openFPGALoader/tar.gz/ea44bb1beab9057da40815ef34df3e5b05938e76 -o loader.tar.gz
+            args+=(--fpga-archive loader.tar.gz)
+          fi
+          python desktop/tools/build_all_in_one.py "${args[@]}" --out-dir "dist/$PACKAGE" --package "dist/$PACKAGE.${{ matrix.ext }}"
+          python scripts/verify_package.py "dist/$PACKAGE.${{ matrix.ext }}"
+      - uses: actions/upload-artifact@v6
+        if: github.event_name != 'pull_request'
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/${{ env.PACKAGE }}.${{ matrix.ext }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: probex-host-tools-*
+          merge-multiple: true
+          path: packages
+      - name: Publish verified archives
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          files=(probex-host-tools-{linux-x86_64,macos-arm64,macos-x86_64}.tar.gz probex-host-tools-windows-x86_64.zip)
+          sha256sum "${files[@]}" > SHA256SUMS
+          options=()
+          if [[ "$TAG" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --generate-notes "${options[@]}" "${files[@]}" SHA256SUMS

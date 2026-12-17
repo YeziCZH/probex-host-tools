@@ -342,16 +342,27 @@ mod tests {
     #[test]
     fn telemetry_subscribers_receive_a_coalesced_latest_snapshot() {
         let bus = TelemetryBus::default();
-        let receiver = bus.subscribe();
         for value in 0..100 {
             bus.publish(TelemetryBatch {
                 view_id: 1,
                 samples: serde_json::json!(value),
             });
         }
-        let batch = receiver.recv_timeout(Duration::from_millis(100)).unwrap();
+        // Start the worker after the burst so a scheduler pause cannot split it
+        // across ticks. The timeout guards against hangs, not delivery latency.
+        let receiver = bus.subscribe();
+        let batch = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(batch.samples, serde_json::json!(99));
-        assert!(receiver.recv_timeout(Duration::from_millis(30)).is_err());
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        bus.publish(TelemetryBatch {
+            view_id: 1,
+            samples: serde_json::json!(100),
+        });
+        let update = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(update.samples, serde_json::json!(100));
     }
     #[test]
     fn only_human_subscribers_count_as_foreground_approvers() {

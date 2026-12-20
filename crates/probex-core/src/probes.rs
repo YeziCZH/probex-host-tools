@@ -158,7 +158,11 @@ impl ResolvedProbe {
                     address,
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     port_path: device.port_chain().to_vec(),
-                    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "windows"
+                    )))]
                     port_path: Vec::new(),
                     speed: device.speed().map(|speed| format!("{speed:?}")),
                     manufacturer: device.manufacturer_string().map(str::to_owned),
